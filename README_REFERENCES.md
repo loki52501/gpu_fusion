@@ -48,6 +48,18 @@ Line numbers below are for v0.35.0 unless marked otherwise.
 | The **output gate** stays unfused: `use_fused_output_gate = False`, and no code in v0.35 sets it True (`grep -rn use_fused_output_gate vllm/` finds only the init and the check) | `vllm/model_executor/models/qwen3_next.py:405-407, 478-481` |
 | The same `sigmoid(gate)` → `attn_output * gate` sequence exists in v0.17 | v0.17.0 `vllm/model_executor/models/qwen3_next.py:942-943` |
 
+## Why the first A100 run showed no compiler effect (fixed)
+
+| Claim | Source |
+|---|---|
+| All Qwen3.5 architectures (`Qwen3_5ForConditionalGeneration` included) are in vLLM 0.35's breakable-CUDA-graph default set on CUDA | `vllm/config/vllm.py:88-97, 144-176` |
+| When enabled (logged as `Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1. Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to opt out.`), it sets `compilation_config.mode = CompilationMode.NONE`, so there is no torch.compile, no Inductor and no fusion passes | `vllm/config/vllm.py:931-955` |
+| With mode NONE, `monitor_torch_compile` logs nothing (it only logs in `VLLM_COMPILE` mode), which is why `torch.compile took` was never found and `debug_dump_path` wrote 0 files | `vllm/compilation/monitor.py:15-60` |
+| Opt-out env var | `vllm/envs.py:787-789` |
+| vLLM 0.35 also uses an AOT compile cache by default (`Directly load AOT compilation`); `VLLM_DISABLE_COMPILE_CACHE=1` turns it off | `vllm/envs.py:404-411`; `vllm/compilation/decorators.py:288-326, 551-600` |
+
+The notebook keeps true stock (no env) as the baseline. It runs every compiler experiment with `VLLM_USE_BREAKABLE_CUDAGRAPH=0`, and gates that torch.compile actually ran in those servers.
+
 ## Custom pass loading (Phase 3)
 
 | Claim | Source |

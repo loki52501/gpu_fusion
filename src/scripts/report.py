@@ -44,6 +44,16 @@ def build(gpu_hourly_usd: float | None = None, out_path: pathlib.Path | None = N
         L += ["## Hardware", f"- GPU: {hw['gpu_name']} (sm_{hw['sm']}, {hw['vram_gb']} GB) [{hwn}]",
               f"- vLLM {hw['vllm']}, torch {hw['torch']}, triton {hw['triton']} [{hwn}]", ""]
 
+    scan, scann = _j("phase1_baseline_server_log_scan.json")
+    if scan:
+        used.append(scann)
+        sm = scan.get("summary", {})
+        L += ["## Compile mode of the stock baseline",
+              f"- torch.compile ran: {sm.get('torch_compile_ran')}; breakable CUDA graphs auto-enabled: "
+              f"{sm.get('breakable_cudagraph')}; CUDA graphs captured: {sm.get('cudagraphs_captured')} [{scann}]",
+              "- If breakable CUDA graphs were auto-enabled, vLLM ran Qwen3.5 without torch.compile, so "
+              "compiler passes only take effect in runs with VLLM_USE_BREAKABLE_CUDAGRAPH=0.", ""]
+
     par2, par2n = _j("phase2_serving_parity.json")
     par3, par3n = _j("phase3_serving_parity.json")
     qual, qualn = _j("phase4_quality.json")

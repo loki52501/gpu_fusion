@@ -4,7 +4,7 @@ from __future__ import annotations
 from bench import bench_serve, raw_metrics, sweep
 from common import (DIRS, PORT_STOCK, PORT_TUNED, assert_clean_gpu, load_state, save_json,
                     update_state)
-from parity_serving import collect, compare
+from parity_serving import collect, compare, exact_rate
 from server import build_cmd, scan_log, start_server, start_tier1, stop_server
 
 TIER1_BENCH = dict(concurrency=16, input_len=512, output_len=128, num_prompts=100)
@@ -90,7 +90,7 @@ def tier2_sweep(prefix: str, port: int, cc: dict | None, env: dict | None = None
 
 
 def pair_parity(label: str, tuned_cc: dict | None, tuned_env: dict | None = None, n: int = 20,
-                max_tokens: int = 64, min_exact: float = 0.9) -> dict:
+                max_tokens: int = 64, min_exact: float = 0.9, control: bool = True) -> dict:
     """temperature=0 stock-vs-tuned output match. Co-located on >= 40 GB GPUs, else sequential."""
     st = load_state()
     model = st.get("model")
@@ -101,6 +101,7 @@ def pair_parity(label: str, tuned_cc: dict | None, tuned_env: dict | None = None
         t = start_tier2("tuned", PORT_TUNED, tuned_cc, tuned_env, colocated=True)
         try:
             a = collect(PORT_STOCK, model, n, max_tokens)
+            a2 = collect(PORT_STOCK, model, n, max_tokens) if control else None
             b = collect(PORT_TUNED, model, n, max_tokens)
         finally:
             stop_server(t)
@@ -109,6 +110,7 @@ def pair_parity(label: str, tuned_cc: dict | None, tuned_env: dict | None = None
         s = start_tier2("stock", PORT_STOCK, None)
         try:
             a = collect(PORT_STOCK, model, n, max_tokens)
+            a2 = collect(PORT_STOCK, model, n, max_tokens) if control else None
         finally:
             stop_server(s)
         assert_clean_gpu(f"parity {label} (tuned half)")
@@ -117,9 +119,12 @@ def pair_parity(label: str, tuned_cc: dict | None, tuned_env: dict | None = None
             b = collect(PORT_TUNED, model, n, max_tokens)
         finally:
             stop_server(t)
-    return compare(a, b, label, min_exact=min_exact,
+    ctrl = exact_rate(a, a2) if a2 is not None else None
+    if ctrl is not None:
+        print(f"control: stock vs stock (same server, sequential) exact match {ctrl:.0%}")
+    return compare(a, b, label, min_exact=min_exact, control_rate=ctrl,
                    meta={"tuned_cc": tuned_cc, "tuned_env": tuned_env, "colocated": colocate,
-                         "max_tokens": max_tokens})
+                         "max_tokens": max_tokens, "requests": "sequential"})
 
 
 def set_tuned(cc: dict | None, env: dict | None, source: str) -> None:

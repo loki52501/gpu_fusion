@@ -147,6 +147,11 @@ LOG_PATTERNS = {
     # vllm/compilation/backends.py: "Compiling a graph for compile range ... takes %.2f s"
     "inductor_compile": r"Compiling a graph for .* takes ([\d.]+) s",
     "cache_hit": r"Directly load the compiled graph",
+    # vllm/compilation/monitor.py + decorators.py (AOT compile cache, on by default in 0.35)
+    "starting_compile": r"Starting torch\.compile",
+    "aot_load": r"Directly load AOT compilation",
+    # vllm/config/vllm.py _maybe_enable_breakable_cudagraph: compile mode forced to NONE
+    "breakable_cg": r"Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1|auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1",
     # vllm/v1/worker/gpu/model_runner.py: "Graph capturing finished in %.0f secs, took %.2f GiB"
     "cudagraph": r"Graph capturing finished in ([\d.]+) secs?, took ([\d.]+) GiB",
     # vllm/v1/worker/gpu/model_runner.py: "Model loading took %s GiB memory ..."
@@ -170,7 +175,9 @@ def scan_log(path) -> dict:
         m = re.findall(pat, text)
         out[k] = m
     out["summary"] = {
-        "torch_compile_ran": bool(out["torch_compile"] or out["dynamo"] or out["cache_hit"]),
+        "torch_compile_ran": bool(out["torch_compile"] or out["dynamo"] or out["cache_hit"]
+                                  or out["starting_compile"] or out["aot_load"]),
+        "breakable_cudagraph": bool(out["breakable_cg"]),
         "cudagraphs_captured": bool(out["cudagraph"]),
         "torch_compile_s": float(out["torch_compile"][-1]) if out["torch_compile"] else None,
         "model_mem_gib": float(out["model_mem_gib"][-1]) if out["model_mem_gib"] else None,

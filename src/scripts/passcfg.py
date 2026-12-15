@@ -61,7 +61,15 @@ SINGLE_GPU_CUDA_CANDIDATES = ["fuse_norm_quant", "fuse_act_quant", "fuse_attn_qu
 def build_phase2_configs(intro: dict, fp8: bool, fx_dump_dir: str) -> tuple[list[dict], list[str]]:
     pcf = set(intro["pass_config_fields"])
     ccf = set(intro["compilation_config_fields"])
-    configs: list[dict] = [{"name": "stock", "cc": None, "why": "default compile + CUDA graphs"}]
+    from common import COMPILE_ENV
+
+    configs: list[dict] = [
+        {"name": "stock", "cc": None, "env": None, "why": "true stock vLLM defaults (for Qwen3.5 on "
+         "CUDA in vLLM 0.35 this means breakable CUDA graphs, torch.compile OFF)"},
+        {"name": "stock_compiled", "cc": None, "env": COMPILE_ENV,
+         "why": "stock config with torch.compile back on (VLLM_USE_BREAKABLE_CUDAGRAPH=0); the "
+                "base every compiler knob below builds on"},
+    ]
     log: list[str] = []
     for f in intro["pass_config_bool_fusions"]:
         note = FUSION_NOTES.get(f, "no note: new field in this vLLM release")
@@ -92,7 +100,21 @@ def build_phase2_configs(intro: dict, fp8: bool, fx_dump_dir: str) -> tuple[list
         log.append("GPU has no FP8 (sm < 89): FP8 quant fusions are doubly irrelevant here.")
     log.append("Model is BF16: fuse_*_quant passes need FP8 quant ops in the graph; "
                "a 0-match result is the expected outcome, not a failure.")
+    for c in configs[2:]:
+        c["env"] = COMPILE_ENV
     return configs, log
+
+
+def breakable_cudagraph_default(architecture: str = "Qwen3_5ForConditionalGeneration") -> dict:
+    """Does the installed vLLM turn torch.compile off for this architecture by default?"""
+    try:
+        from vllm.config.vllm import default_breakable_cudagraph_architectures
+
+        archs = default_breakable_cudagraph_architectures()
+        return {"known": True, "architecture": architecture, "compile_off_by_default": architecture in archs}
+    except Exception as e:  # older vLLM: no breakable CUDA graph default
+        return {"known": False, "architecture": architecture, "compile_off_by_default": False,
+                "note": f"{type(e).__name__}: {e}"}
 
 
 def debug_dump_config(intro: dict, path: str) -> dict | None:

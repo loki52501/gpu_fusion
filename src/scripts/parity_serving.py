@@ -31,12 +31,21 @@ def collect(port: int, model: str, n: int = 50, max_tokens: int = 64) -> list[di
         r = completion(port, model, p, max_tokens=max_tokens, temperature=0.0)
         return {"prompt": p, "text": r["choices"][0]["text"]}
 
-    with cf.ThreadPoolExecutor(8) as ex:
+    # One request at a time: with concurrent requests the batch composition (and so the
+    # GEMM shapes / reduction order) differs run to run, which flips greedy tokens even
+    # between two identical servers. Sequential requests make the comparison deterministic.
+    with cf.ThreadPoolExecutor(1) as ex:
         return list(ex.map(one, ps))
 
 
+def exact_rate(a: list[dict], b: list[dict]) -> float:
+    return sum(x["text"] == y["text"] for x, y in zip(a, b)) / max(1, len(a))
+
+
 def compare(a: list[dict], b: list[dict], label: str, min_exact: float = 0.9,
-            meta: dict | None = None) -> dict:
+            meta: dict | None = None, control_rate: float | None = None) -> dict:
+    """PASS if tuned-vs-stock exact match >= min_exact, or >= the stock-vs-stock control
+    rate (the noise floor of the server itself), when a control was measured."""
     rows = []
     for x, y in zip(a, b):
         ta, tb = x["text"], y["text"]
@@ -44,9 +53,11 @@ def compare(a: list[dict], b: list[dict], label: str, min_exact: float = 0.9,
         rows.append({"prompt": x["prompt"], "exact": ta == tb, "first_divergence_char": None if ta == tb else div,
                      "a": ta, "b": tb})
     exact = sum(r["exact"] for r in rows) / max(1, len(rows))
+    passed = exact >= min_exact or (control_rate is not None and exact >= control_rate)
     res = {"label": label, "n": len(rows), "exact_match_rate": exact, "min_exact_required": min_exact,
-           "passed": exact >= min_exact, "rows": rows, "meta": meta or {}}
+           "control_stock_vs_stock_rate": control_rate, "passed": passed, "rows": rows, "meta": meta or {}}
     save_json(DIRS["results"] / f"{label}.json", res)
     print(f"[{'PASS' if res['passed'] else 'FAIL'}] temperature=0 parity {label}: "
-          f"{exact:.0%} exact ({sum(r['exact'] for r in rows)}/{len(rows)}), need >= {min_exact:.0%}")
+          f"{exact:.0%} exact ({sum(r['exact'] for r in rows)}/{len(rows)}), need >= {min_exact:.0%}"
+          + (f" or >= control {control_rate:.0%}" if control_rate is not None else ""))
     return res

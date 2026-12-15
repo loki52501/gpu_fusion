@@ -201,7 +201,9 @@ md(r"""
 - **Tier 1** (port 8010) is a 4-layer copy with random (*dummy*) weights. It starts fast, so we iterate on it. Qwen3.5-0.8B has 24 layers laid out as **6 × (3 Gated DeltaNet + 1 Gated Attention)**, so the first 4 layers are exactly **3 DeltaNet + 1 attention**. Both layer types are still exercised. We first try `--hf-overrides '{"text_config": {"num_hidden_layers": 4}}'`, because Qwen3.5 wraps its text model inside a multimodal config. If that fails, we fall back to the flat `{"num_hidden_layers": 4}`. To prove the override worked, the cell checks that the model loads in under 1 GiB. The full model is about 1.6 GiB in BF16.
 - **Tier 2** (port 8000) is the real model. All reported numbers come from here.
 
-**Exit gates:** Tier 1 starts in < 45 s and answers `/v1/completions`. The log shows torch.compile ran and CUDA graphs were captured. Baseline JSONs are saved, and a top-20 kernel table is written.
+**Exit gates:** Tier 1 starts in < 45 s and answers `/v1/completions`. The log shows CUDA graphs were captured, and which compile mode vLLM picked. Baseline JSONs are saved, and a top-20 kernel table is written.
+
+> **What the first A100 run found.** vLLM 0.35 on NVIDIA auto-enables *breakable CUDA graphs* for every Qwen3.5 architecture. That sets the compilation mode to NONE, so **stock vLLM does not run torch.compile on this model at all**. The server log says `Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1`. The sources are `vllm/config/vllm.py` L88-97 (`_QWEN3_5_ARCHITECTURES`), L144-176 and L931-955. Without torch.compile there is no Inductor and no fusion pass, built-in or custom. So the stock baseline below is measured exactly as vLLM ships it. Every compiler experiment in Phases 2-4 runs with the documented opt-out `VLLM_USE_BREAKABLE_CUDAGRAPH=0`. The extra `stock_compiled` row in Phase 2 measures what turning compile back on costs or gains by itself.
 
 > The first Tier 1 start compiles from scratch and is usually slower than 45 s. The cell records that cold time, restarts once from the warm compile cache on Drive, and gates on the warm time. Both times go into `STATE.md`.
 """)
@@ -246,7 +248,12 @@ CONC = st["hardware"]["flags"]["concurrencies"]
 out = phases.tier2_sweep("phase1_baseline", PORT_STOCK, cc=None, concurrencies=CONC)
 scan = out["log_scan"]
 print(bench.table({f"stock c={c}": r for c, r in out["results"].items()}))
-g1 = gate("phase1_torch_compile_ran", scan["torch_compile_ran"], f"torch.compile {scan['torch_compile_s']} s")
+if scan["breakable_cudagraph"] and not scan["torch_compile_ran"]:
+    print("INFO: vLLM auto-enabled breakable CUDA graphs for Qwen3.5 -> compile mode NONE (no torch.compile). "
+          "Stock baseline kept as shipped; compile-based phases use VLLM_USE_BREAKABLE_CUDAGRAPH=0.")
+g1 = gate("phase1_compile_mode_identified", scan["torch_compile_ran"] or scan["breakable_cudagraph"],
+          f"torch.compile ran={scan['torch_compile_ran']} ({scan['torch_compile_s']} s), "
+          f"breakable CUDA graphs auto-enabled={scan['breakable_cudagraph']}")
 g2 = gate("phase1_cudagraphs_captured", scan["cudagraphs_captured"], "found 'Graph capturing finished' in server log")
 g3 = gate("phase1_baseline_saved", all((DIRS["results"] / f"phase1_baseline_c{c}.json").exists() for c in CONC))
 update_state({"phase1": {"stock_cmd": out["server"]["cmd"], "concurrencies": CONC, "log_scan": scan}})
@@ -285,6 +292,8 @@ md(r"""
 2. **Some fusions do nothing on this model.** `fuse_norm_quant`, `fuse_act_quant` and `fuse_attn_quant` merge a norm, activation or attention op with an **FP8** quantize step. Qwen3.5-0.8B runs in BF16, so there is nothing for them to match. We log that instead of claiming a win.
 3. **QK-Norm + RoPE fusion** (`enable_qk_norm_rope_fusion`) is off by default and only tested on sm90/sm100. We run it ON and OFF and read the logged match count. Our guess is 0 matches on Qwen3.5, for two reasons. Its pattern is traced with a cos/sin cache as wide as the whole head, but Qwen3.5 rotates only 64 of each head's 256 dims (*partial RoPE*). And on CUDA, Qwen3.5 already calls its own fused Triton kernel, `fused_qk_rmsnorm_rope_gate`, so the unfused pattern never shows up in the graph. The match count settles it.
 
+**Compile has to be switched back on first.** For Qwen3.5, stock vLLM 0.35 runs without torch.compile (see the Phase 1 note). So every row below except `stock` sets `VLLM_USE_BREAKABLE_CUDAGRAPH=0`. `stock_compiled` is that opt-out alone, with no other change. The winner still has to beat **true stock**.
+
 **Other knobs:**
 - `compile_sizes [1,2,4,8,16]`: build exact-shape kernels for small decode batches.
 - A denser `cudagraph_capture_sizes` list: less padding between captured batch sizes.
@@ -302,11 +311,15 @@ intro = passcfg.introspect(print_source=True)
 configs, notes = passcfg.build_phase2_configs(intro, st["hardware"]["flags"]["fp8"], str(DIRS["profiles"] / "fx_dump"))
 print("PassConfig fusion fields found:", intro["pass_config_bool_fusions"])
 for c in configs:
-    print(f"  - {c['name']:<34} {json.dumps(c['cc'])}\n      why: {c['why']}")
+    print(f"  - {c['name']:<34} cc={json.dumps(c['cc'])} env={c.get('env')}\n      why: {c['why']}")
 for n in notes:
     print("  NOTE:", n)
-save_json(DIRS["results"] / "phase2_configs.json", {"introspection": intro, "configs": configs, "notes": notes})
-update_state({"phase2": {"pass_config_fields": intro["pass_config_fields"], "config_names": [c["name"] for c in configs]}})
+brk = passcfg.breakable_cudagraph_default()
+print("breakable-CUDA-graph default for Qwen3.5 in this vLLM:", brk)
+save_json(DIRS["results"] / "phase2_configs.json", {"introspection": intro, "configs": configs, "notes": notes,
+                                                    "breakable_cudagraph_default": brk})
+update_state({"phase2": {"pass_config_fields": intro["pass_config_fields"], "config_names": [c["name"] for c in configs],
+                         "breakable_cudagraph_default": brk}})
 gate("phase2_configs_from_real_fields", len(configs) > 1, f"{len(configs)} configs")
 append_log("Phase 2 / introspection", [f"PassConfig fields: {intro['pass_config_fields']}"] + [f"note: {n}" for n in notes])
 """)
@@ -320,11 +333,12 @@ for c in cfg + [cfg[0] | {"name": "stock_repeat"}]:
     probe = bool(c["cc"] and "pass_config" in c["cc"])
     # probe: startup-only run at DEBUG level with a fresh compile (match counts are DEBUG logs and
     # passes only log when they actually run), then the benchmark itself at normal log level.
-    row = phases.tier1_bench(f"phase2_{c['name']}", c["cc"], timeout_s=c.get("timeout_s", 600),
+    row = phases.tier1_bench(f"phase2_{c['name']}", c["cc"], env=c.get("env"), timeout_s=c.get("timeout_s", 600),
                              result_name=f"phase2_tier1_{c['name'].replace('=', '_')}.json",
                              probe_debug=probe)
     scan = row.get("probe_scan") or row.get("log_scan", {})
-    row["notes"] = (f"qk_sites={scan.get('qk_norm_rope_sites')} fusions='{scan.get('enabled_fusions')}'"
+    row["notes"] = (f"compile={row.get('log_scan', {}).get('torch_compile_ran')} "
+                    f"qk_sites={scan.get('qk_norm_rope_sites')} fusions='{scan.get('enabled_fusions')}'"
                     + (f" matches={row.get('probe_scan', {}).get('match_summary', '')}" if probe else "")
                     + (" | expected no-op on BF16" if c.get("expect_noop") else "")
                     + (f" | ERROR {row['error'][:80]}" if row.get("error") else ""))
@@ -344,16 +358,24 @@ qk_on = next((r for r in rows if r["name"] == "phase2_enable_qk_norm_rope_fusion
 qk_off = next((r for r in rows if r["name"] == "phase2_enable_qk_norm_rope_fusion=off"), None)
 summary = {"rows": rows, "stock_median_tpot_ms": stock_tpot, "noise_frac": noise, "threshold_frac": threshold,
            "winner": win["name"] if win else "stock", "winner_cc": win["cc"] if win else None,
+           "winner_env": (win.get("env") or {}) if win else {},
            "qk_norm_rope": {"on": qk_on and qk_on.get("probe_scan"), "off": qk_off and qk_off.get("probe_scan")}}
 save_json(DIRS["results"] / "phase2_summary.json", summary)
 qk_sites = ((qk_on or {}).get("probe_scan") or {}).get("qk_norm_rope_sites", 0)
 print(f"\nstock TPOT {stock_tpot:.3f} ms | noise {noise:.1%} | threshold {threshold:.1%} | winner: {summary['winner']}")
 print(f"QK-norm-rope fusion ON matched {qk_sites} site(s) on Qwen3.5 (partial RoPE 64/256).")
+sc = next((r for r in rows if r["name"] == "phase2_stock_compiled"), {})
+print(f"torch.compile back on (stock_compiled): {sc.get('median_tpot_ms')} ms vs true stock {stock_tpot:.3f} ms; "
+      f"compile ran in that server: {sc.get('log_scan', {}).get('torch_compile_ran')}")
+gate("phase2_compiled_rows_really_compiled",
+     all(r.get("log_scan", {}).get("torch_compile_ran") for r in rows if r.get("env") and not r.get("error")),
+     "every row with VLLM_USE_BREAKABLE_CUDAGRAPH=0 shows torch.compile in its log")
 gate("phase2_tier1_sweep_done", len(rows) == len(cfg) + 1, f"{len(rows)} runs")
 gate("phase2_qk_norm_rope_ab_measured", qk_on is not None and qk_off is not None, f"ON sites={qk_sites}")
-update_state({"phase2": {"winner": summary["winner"], "winner_cc": summary["winner_cc"], "qk_norm_rope_sites": qk_sites,
+update_state({"phase2": {"winner": summary["winner"], "winner_cc": summary["winner_cc"],
+                         "winner_env": summary["winner_env"], "qk_norm_rope_sites": qk_sites,
                          "stock_tier1_tpot_ms": stock_tpot, "noise_frac": noise}})
-append_log("Phase 2 / Tier 1 sweep", [f"{r['name']}: cc={json.dumps(r['cc'])} median_tpot={r.get('median_tpot_ms')} p99_tpot={r.get('p99_tpot_ms')} {r['notes']}" for r in rows]
+append_log("Phase 2 / Tier 1 sweep", [f"{r['name']}: cc={json.dumps(r['cc'])} env={r.get('env')} median_tpot={r.get('median_tpot_ms')} p99_tpot={r.get('p99_tpot_ms')} {r['notes']}" for r in rows]
            + [f"winner={summary['winner']} (threshold {threshold:.1%})", f"QK-norm-rope ON sites={qk_sites}"])
 """)
 code(r"""
@@ -367,8 +389,12 @@ if dcc is None:
     gate("phase2_fx_dump", False, "debug_dump_path not in this vLLM's CompilationConfig")
 else:
     assert_clean_gpu("fx dump")
-    info = server.start_tier1("phase2_fx_dump", compilation_config=dcc, env_extra={"VLLM_DISABLE_COMPILE_CACHE": "1"})
+    info = server.start_tier1("phase2_fx_dump", compilation_config=dcc,
+                              env_extra=with_compile({"VLLM_DISABLE_COMPILE_CACHE": "1"}))
     server.stop_server(info)
+    dscan = server.scan_log(info["log"])["summary"]
+    print("dump run log scan:", dscan)
+    gate("phase2_fx_dump_compiled", dscan["torch_compile_ran"], "torch.compile ran in the dump run")
     files = [p for p in dump.rglob("*.py")]
     text = "\n".join(p.read_text(errors="replace") for p in files)
     counts = {k: len(re.findall(p, text)) for k, p in {
@@ -390,21 +416,22 @@ code(r"""
 # 2d. Promote the winner to Tier 2: parity first, then rerun the Phase 1 sweep
 st = require_state("phase2.winner")
 win_cc = st["phase2"]["winner_cc"]
+win_env = st["phase2"].get("winner_env") or {}
 if st["phase2"]["winner"] == "stock":
     phases.set_tuned(None, {}, "phase2: no built-in config beat stock beyond noise")
     gate("phase2_promotion", True, "nothing to promote: stock stays the tuned config for now")
     append_log("Phase 2 / promotion", ["winner=stock, Tier 2 rerun skipped (identical to Phase 1 baseline)"])
 else:
-    par = phases.pair_parity("phase2_serving_parity", win_cc, None, n=20)
+    par = phases.pair_parity("phase2_serving_parity", win_cc, win_env, n=20)
     if not par["passed"]:
         gate("phase2_promotion", False, "temperature=0 parity failed: winner NOT promoted")
     else:
-        out = phases.tier2_sweep("phase2_tuned", PORT_TUNED, win_cc)
-        phases.set_tuned(win_cc, {}, f"phase2:{st['phase2']['winner']}")
+        out = phases.tier2_sweep("phase2_tuned", PORT_TUNED, win_cc, win_env)
+        phases.set_tuned(win_cc, win_env, f"phase2:{st['phase2']['winner']}")
         print(bench.table({**{f"stock c={c}": load_json(DIRS['results'] / f'phase1_baseline_c{c}.json') for c in out['results']},
                            **{f"tuned c={c}": r for c, r in out['results'].items()}}))
         gate("phase2_promotion", True, f"promoted {st['phase2']['winner']}")
-        append_log("Phase 2 / Tier 2 promotion", [f"cc: {json.dumps(win_cc)}", f"server: `{' '.join(out['server']['cmd'])}`",
+        append_log("Phase 2 / Tier 2 promotion", [f"cc: {json.dumps(win_cc)}", f"env: {win_env}", f"server: `{' '.join(out['server']['cmd'])}`",
                    f"parity exact={par['exact_match_rate']:.2%}"] + [f"c={c}: {bench.raw_metrics(r)}" for c, r in out["results"].items()])
 """)
 
@@ -429,7 +456,9 @@ So we use `{"inductor_passes": {"post_grad_custom_post_pass": "custom_pass.CUSTO
 
 **Bad-tile control:** BLOCK_SIZE=32 with num_warps=32 (1024 threads per 32 elements). It should still pass parity and be **slower**. That shows the benchmark can catch a bad kernel.
 
-**Exit gates:** kernel parity PASS, match count > 0 in the server log, Tier 1 numbers for every variant, and temperature=0 parity on Tier 2 before any claim.
+**Compile must be on.** The pass lives inside torch.compile, so every custom run sets `VLLM_USE_BREAKABLE_CUDAGRAPH=0` (see the Phase 1 note). Each run is compared two ways. Against `base_compiled` (same config, pass off) it shows the pass's own effect. Against true `stock` it is the claim that matters to a user.
+
+**Exit gates:** kernel parity PASS, torch.compile ran, match count > 0 in the server log, Tier 1 numbers for every variant, and temperature=0 parity on Tier 2 before any claim.
 """)
 writefile("passes/fused_op.py")
 writefile("passes/test_parity.py")
@@ -496,30 +525,35 @@ code(r"""
 import copy
 st = require_state("phase3.kernel_parity", "phase2.winner")
 base_cc = st["phase2"]["winner_cc"]
+base_env = with_compile(st["phase2"].get("winner_env"))   # the pass needs torch.compile on
 
 def with_hook(cc):
     out = copy.deepcopy(cc) if cc else {}
     out.setdefault("inductor_passes", {}).update(st["phase3"]["cc_hook"]["inductor_passes"])
     return out
 
-runs = [("base", base_cc, {}),
-        ("custom", with_hook(base_cc), {"CORAL_BLOCK": 1024, "CORAL_WARPS": 4, "CORAL_PDL": 0}),
-        ("badtile", with_hook(base_cc), {"CORAL_BLOCK": 32, "CORAL_WARPS": 32, "CORAL_PDL": 0})]
+runs = [("stock", None, {}),
+        ("base_compiled", base_cc, base_env),
+        ("custom", with_hook(base_cc), {**base_env, "CORAL_BLOCK": 1024, "CORAL_WARPS": 4, "CORAL_PDL": 0}),
+        ("badtile", with_hook(base_cc), {**base_env, "CORAL_BLOCK": 32, "CORAL_WARPS": 32, "CORAL_PDL": 0})]
 if st["phase3"]["pdl_enabled"] and st["phase3"]["kernel_parity"].get("pdl"):
-    runs.insert(2, ("custom_pdl", with_hook(base_cc), {"CORAL_BLOCK": 1024, "CORAL_WARPS": 4, "CORAL_PDL": 1}))
+    runs.insert(3, ("custom_pdl", with_hook(base_cc), {**base_env, "CORAL_BLOCK": 1024, "CORAL_WARPS": 4, "CORAL_PDL": 1}))
 else:
     print("PDL skipped: requires sm_90+")
 rows = []
 for name, cc, env in runs:
-    if name != "base" and not st["phase3"]["kernel_parity"].get("default"):
+    if name not in ("stock", "base_compiled") and not st["phase3"]["kernel_parity"].get("default"):
         print(f"skip {name}: kernel parity failed"); continue
     row = phases.tier1_bench(f"phase3_{name}", cc, env=env, result_name=f"phase3_tier1_{name}.json", fresh_compile=True)
     m = row.get("log_scan", {}).get("coral_matches", 0)
-    row["notes"] = f"coral_matches={m} graph_breaks={row.get('log_scan', {}).get('graph_breaks')}"
+    row["notes"] = (f"compile={row.get('log_scan', {}).get('torch_compile_ran')} coral_matches={m} "
+                    f"graph_breaks={row.get('log_scan', {}).get('graph_breaks')}")
     rows.append(row)
     print(f"{name:<12} median TPOT {row.get('median_tpot_ms')} ms  p99 {row.get('p99_tpot_ms')}  {row['notes']}")
 by = {r["name"].replace("phase3_", ""): r for r in rows}
 matches = by.get("custom", {}).get("log_scan", {}).get("coral_matches", 0)
+gate("phase3_custom_run_compiled", bool(by.get("custom", {}).get("log_scan", {}).get("torch_compile_ran")),
+     "torch.compile ran in the custom-pass server (required for the pass to execute)")
 g_match = gate("phase3_match_count_gt_0", matches > 0, f"{matches} replacement(s) logged by CoralFusion")
 if not g_match:
     gb = by.get("custom", {}).get("log_scan", {}).get("graph_breaks")
@@ -529,12 +563,17 @@ if not g_match:
 if "badtile" in by and "custom" in by and by["badtile"].get("median_tpot_ms") and by["custom"].get("median_tpot_ms"):
     gate("phase3_badtile_slower_tier1", by["badtile"]["median_tpot_ms"] > by["custom"]["median_tpot_ms"],
          f"bad {by['badtile']['median_tpot_ms']:.3f} vs custom {by['custom']['median_tpot_ms']:.3f} ms")
-bt = by.get("base", {}).get("median_tpot_ms")
+bt = by.get("stock", {}).get("median_tpot_ms")
+bc = by.get("base_compiled", {}).get("median_tpot_ms")
 best = min((r for k, r in by.items() if k in ("custom", "custom_pdl") and r.get("median_tpot_ms")),
            key=lambda r: r["median_tpot_ms"], default=None)
 thr = max(0.02, st["phase2"].get("noise_frac", 0.0))
 wins = bool(g_match and best and bt and best["median_tpot_ms"] < bt * (1 - thr))
-summary = {"rows": rows, "base_cc": base_cc, "matches": matches, "threshold_frac": thr,
+if best and bc:
+    print(f"pass effect vs base_compiled: {100 * (best['median_tpot_ms'] / bc - 1):+.1f}% TPOT; "
+          f"vs true stock: {100 * (best['median_tpot_ms'] / bt - 1):+.1f}% TPOT" if bt else "")
+summary = {"rows": rows, "base_cc": base_cc, "base_env": base_env, "matches": matches, "threshold_frac": thr,
+           "stock_median_tpot_ms": bt, "base_compiled_median_tpot_ms": bc,
            "winner": best["name"] if wins else "base", "winner_cc": best["cc"] if wins else base_cc,
            "winner_env": best["env"] if wins else {}}
 save_json(DIRS["results"] / "phase3_summary.json", summary)
@@ -550,7 +589,7 @@ if st["phase3"]["winner"] == "base":
     gate("phase3_promotion", True, "custom pass did not beat the base on Tier 1: not promoted (honest result)")
     append_log("Phase 3 / promotion", ["not promoted"])
 else:
-    cc, env = st["phase3"]["winner_cc"], {**st["phase3"]["winner_env"], "VLLM_DISABLE_COMPILE_CACHE": "0"}
+    cc, env = st["phase3"]["winner_cc"], st["phase3"]["winner_env"]
     par = phases.pair_parity("phase3_serving_parity", cc, env, n=20)
     if gate("phase3_serving_parity", par["passed"], f"{par['exact_match_rate']:.0%} exact"):
         out = phases.tier2_sweep("phase3_tuned", PORT_TUNED, cc, env)
@@ -628,13 +667,13 @@ else:
 print("final tuned:", src, json.dumps(cc), env)
 qual = phases.pair_parity("phase4_quality", cc, env, n=50, max_tokens=64)
 gate("phase4_quality_parity", qual["passed"], f"{qual['exact_match_rate']:.0%} exact on 50 prompts")
-if qual["passed"] and cc:
+if qual["passed"] and (cc or env):
     out = phases.tier2_sweep("final_tuned", PORT_TUNED, cc, env)
     phases.set_tuned(cc, env, src)
     print(bench.table({f"final tuned c={c}": r for c, r in out["results"].items()}))
     append_log("Phase 4 / final tuned sweep", [f"cc: {json.dumps(cc)}", f"env: {env}", f"server: `{' '.join(out['server']['cmd'])}`"]
                + [f"c={c}: {bench.raw_metrics(r)}" for c, r in out["results"].items()])
-elif not cc:
+elif not (cc or env):
     print("tuned == stock: nothing to sweep")
 """)
 code(r"""

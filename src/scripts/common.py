@@ -26,6 +26,18 @@ PORT_TIER1, PORT_STOCK, PORT_TUNED = 8010, 8000, 8001
 MIN_VLLM = "0.17.0"
 CLEAN_GPU_MB = 500
 
+# vLLM 0.35 auto-enables "breakable CUDA graphs" for Qwen3.5 on NVIDIA, which sets
+# compilation mode to NONE: no torch.compile, no Inductor, no fusion passes (built-in
+# or custom). See vllm/config/vllm.py _QWEN3_5_ARCHITECTURES (L88-97),
+# default_breakable_cudagraph_architectures (L144-176), _maybe_enable_breakable_cudagraph
+# (L931-955). Every compile-based config therefore runs with this opt-out; true stock
+# (no env) stays the baseline.
+COMPILE_ENV = {"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}
+
+
+def with_compile(env: dict | None = None) -> dict:
+    return {**COMPILE_ENV, **(env or {})}
+
 _BEGIN = "<!-- STATE_JSON_BEGIN"
 _END = "STATE_JSON_END -->"
 
