@@ -43,6 +43,15 @@ Line numbers are for **v0.33.0** unless marked otherwise.
 | Match-count "probe" starts doubled the cost of every `pass_config` row (probe with cache disabled, then a second full compile) | A custom `VLLM_LOGGING_CONFIG_PATH` dictConfig replaces vLLM's config (`vllm/logger.py:255-269`), and vLLM's record factory is still installed (`:228-231`); the path is read by `LoggingConfig` (`vllm/config/logging.py:42-43`) | One run per row: fresh compile + DEBUG for `vllm.compilation.*` only. Tested against the real vLLM 0.33.0 logger: compilation DEBUG lines print, scheduler DEBUG lines don't |
 | Tier 1 warm start 64 s (gate 45 s) with `torch.compile` only 0.38 s, so compile isn't the cost | `Model loading took ... seconds` (`model_runner.py:429`), `Initial profiling/warmup run took` (`vllm/compilation/monitor.py:92`), `Graph capturing finished` (`model_runner.py:1164`), `init engine (...) took` (`vllm/v1/engine/core.py:396-413`) | Phase 1a prints this breakdown; the gate stays honest (FAIL) |
 
+## Phase 2c (`debug_dump_path`) on vLLM 0.33 + torch 2.14 + Python 3.13
+
+| Problem | Source | Fix |
+|---|---|---|
+| `debug_dump_path` makes vLLM 0.33 call `depyf.prepare_debug()` (no compat layer) around the compile | v0.33.0 `vllm/compilation/monitor.py:42-49`; v0.35.0 adds `vllm/compilation/depyf_compat.py` for exactly the next row | `scripts/depyf_fix/usercustomize.py`, on `PYTHONPATH` for the 2c server only (Python's `site` module imports `usercustomize` at start-up) |
+| depyf 0.20.0's hook is `patched_load_by_key_path(key, path, linemap=None, attrs=None)`, but torch 2.14's `PyCodeCache.load()` always passes `set_sys_modules=`, so the compile dies with `TypeError: patched_load_by_key_path() got an unexpected keyword argument 'set_sys_modules'` | depyf 0.20.0 `depyf/explain/patched_load_by_key_path.py`, `enable_debugging.py:176-185`; torch v2.14.0 `torch/_inductor/codecache.py:4785-4795` (callers include `async_compile.py:480`, `codecache.py:4889`, `select_algorithm.py:2962`) | Replace the hook with one that accepts and forwards `**kwargs`, the same patch as v0.35.0's `depyf_compat._patch_load_by_key_path`. **Reproduced on CPU** (torch 2.15, Python 3.13): TypeError without it, works with it |
+| Python 3.13's `dis` prints jump targets as labels (`to L1`); depyf's `Instruction.get_jump_target` does `int("L1")`, and the `ValueError` escapes `DebuggableHook` (which only catches `DecompilationError`/`SyntaxError`) into Dynamo as `InternalTorchDynamoError` | depyf 0.20.0 `depyf/code_transform.py:39-41`, `explain/enable_debugging.py` (`DebuggableHook.__call__`) | For labels, use `argval` (already the absolute offset in 3.13); make any decompiler exception non-fatal (return `None`, so Dynamo keeps its own bytecode). **Reproduced on CPU**: a real `torch.compile` under `prepare_debug` crashes without it and compiles + dumps 4 files with it |
+| The old target check counted only `aten.sigmoid`, but depyf's Dynamo-level dumps spell it `torch.sigmoid` (the CPU reproduction dumped 18 `torch.sigmoid`, 0 `aten.sigmoid`) | dumped files | Count both. A failed dump server is now a FAIL gate with its root cause, not an uncaught exception |
+
 ## Model facts
 
 | Claim | Source |
@@ -136,4 +145,5 @@ Line numbers are for **v0.33.0** unless marked otherwise.
 - **`hw.qwen35_impl`:** run against fake vLLM trees laid out like v0.33.0 (compiled) and v0.35.0 (eager NVIDIA package). It must report compiled=True and compiled=False respectively.
 - **State and orchestration:** `STATE.md` round-trip, `require_state`, `require_compiled_stock`, serving parity (with the stock-vs-stock control), the search (resume, parity rejection), log scanning, and report generation, all exercised against fake results JSONs.
 - **Install cell:** run with pip and `nvidia-smi` stubbed. It passes with no reinstall when pins match; it fails and names the package when transformers is too new; it fails when the driver supports only CUDA 12; and it tries `vllm==0.33.0` when 0.35 is installed.
+- **Phase 2c:** the depyf fix was reproduced and verified on CPU against the real depyf 0.20.0. The 2c cell's own source was run with the server stubbed out, both healthy and crashing.
 - **Not tested:** anything that needs a GPU or a real vLLM install (server start, Triton execution, real match counts, benchmarks).

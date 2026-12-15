@@ -90,7 +90,7 @@ drive.mount("/content/drive")
 
 import pathlib
 ROOT = pathlib.Path("{ROOT}")
-for sub in ["scripts", "passes", "profiles", "results", "demo", "cache/inductor", "cache/vllm", "logs"]:
+for sub in ["scripts", "scripts/depyf_fix", "passes", "profiles", "results", "demo", "cache/inductor", "cache/vllm", "logs"]:
     (ROOT / sub).mkdir(parents=True, exist_ok=True)
 print("[PASS] Drive mounted; folder tree ready under", ROOT)
 """)
@@ -181,9 +181,10 @@ These cells only **write files**. They keep the notebook readable and make each 
 | `phases.py` | Tier 1 / Tier 2 / parity orchestration |
 | `search.py` | Phase 4 evolutionary search |
 | `report.py` | builds `FOUNDER_REPORT.md` from the results JSONs |
+| `depyf_fix/usercustomize.py` | makes `debug_dump_path` (Phase 2c) work on vLLM 0.33 + torch 2.14 + Python 3.13; loaded only by the 2c server |
 """)
 for f in ["common.py", "hw.py", "server.py", "bench.py", "profile_kernels.py", "passcfg.py",
-          "parity_serving.py", "phases.py", "search.py", "report.py"]:
+          "parity_serving.py", "phases.py", "search.py", "report.py", "depyf_fix/usercustomize.py"]:
     writefile(f"scripts/{f}")
 
 code(rf"""
@@ -448,28 +449,45 @@ if dcc is None:
     gate("phase2_fx_dump", False, "debug_dump_path not in this vLLM's CompilationConfig")
 else:
     assert_clean_gpu("fx dump")
-    info = server.start_tier1("phase2_fx_dump", compilation_config=dcc,
-                              env_extra={"VLLM_DISABLE_COMPILE_CACHE": "1"})
-    server.stop_server(info)
-    dscan = server.scan_log(info["log"])["summary"]
-    print("dump run log scan:", dscan)
-    gate("phase2_fx_dump_compiled", dscan["torch_compile_ran"], "torch.compile ran in the dump run")
-    files = [p for p in dump.rglob("*.py")]
+    # debug_dump_path runs depyf inside the compile. scripts/depyf_fix/usercustomize.py fixes depyf 0.20.0
+    # for torch 2.14 (set_sys_modules) and Python 3.13 (jump labels); it goes on PYTHONPATH for THIS server only.
+    env = {"VLLM_DISABLE_COMPILE_CACHE": "1",                 # debug_dump_path is not in the cache key
+           "PYTHONPATH": f"{DIRS['scripts'] / 'depyf_fix'}:{vllm_env()['PYTHONPATH']}"}
+    log = DIRS["logs"] / "phase2_fx_dump.log"
+    started = True
+    try:
+        info = server.start_tier1("phase2_fx_dump", compilation_config=dcc, env_extra=env)
+        server.stop_server(info)
+    except RuntimeError as e:
+        started = False
+        print(f"dump server did not come up: {e}")
+    log_text = log.read_text(errors="replace") if log.exists() else ""
+    dscan = server.scan_log(log)["summary"] if log.exists() else {}
+    print("depyf fix active in the server:", "[coral] depyf load_by_key_path hook patched" in log_text,
+          "| decompiler warnings (non-fatal):", log_text.count("[coral] depyf could not decompile"))
+    gate("phase2_fx_dump_server_ok", started, str(log))
+    gate("phase2_fx_dump_compiled", bool(dscan.get("torch_compile_ran")), "torch.compile ran in the dump run")
+    files = sorted(dump.rglob("*.py"))
     text = "\n".join(p.read_text(errors="replace") for p in files)
+    # depyf writes Dynamo-level graphs (torch.sigmoid), post-grad graphs (aten.sigmoid) and kernels.
     counts = {k: len(re.findall(p, text)) for k, p in {
-        "aten.sigmoid": r"aten\.sigmoid", "aten.mul": r"aten\.mul\.Tensor",
+        "sigmoid, Dynamo graph (torch.sigmoid)": r"torch\.sigmoid",
+        "sigmoid, post-grad graph (aten.sigmoid)": r"aten\.sigmoid",
         "fused_qk_rmsnorm_rope_gate / triton wrapper": r"fused_qk_rmsnorm_rope_gate|triton_kernel_wrapper",
         "rotary_embedding op": r"rotary_embedding", "rms_norm op": r"rms_norm",
         "unified attention op": r"unified_attention", "gdn / linear attention op": r"gdn|gated_delta"}.items()}
-    print(f"{len(files)} dumped graph files under {dump}")
+    print(f"{len(files)} dumped files under {dump}")
     for k, v in counts.items():
         print(f"  {k:<46} {v}")
-    save_json(DIRS["results"] / "phase2_fx_dump_scan.json", {"files": [str(p) for p in files], "counts": counts})
+    save_json(DIRS["results"] / "phase2_fx_dump_scan.json", {"files": [str(p) for p in files], "counts": counts,
+                                                             "server_started": started, "log": str(log)})
     update_state({"phase2": {"fx_dump": str(dump), "fx_counts": counts}})
     gate("phase2_fx_dump", len(files) > 0, f"{len(files)} files")
-    gate("phase3_target_present_in_graph", counts["aten.sigmoid"] > 0,
-         "sigmoid output gate visible in FX graph (Phase 3 target)")
-    append_log("Phase 2 / FX dump", [f"cc: {json.dumps(dcc)}", f"counts: {counts}"])
+    sig = counts["sigmoid, Dynamo graph (torch.sigmoid)"] + counts["sigmoid, post-grad graph (aten.sigmoid)"]
+    gate("phase3_target_present_in_graph", sig > 0,
+         f"{sig} sigmoid ops in the compiled graph (candidate only: Phase 3's CoralFusion match count is the proof)")
+    append_log("Phase 2 / FX dump", [f"cc: {json.dumps(dcc)}", f"env: {env}", f"server started: {started}",
+                                     f"counts: {counts}"])
 """)
 code(r"""
 # 2d. Promote the winner to Tier 2: parity first, then rerun the Phase 1 sweep
@@ -829,6 +847,23 @@ print("\nGate summary:")
 for k, v in st.get("gates", {}).items():
     print(f"  [{'PASS' if v['ok'] else 'FAIL'}] {k}  {v['detail'][:90]}")
 """)
+
+import hashlib, json as _json
+ids_path = REPO / "tools" / "cell_ids.json"
+known = _json.loads(ids_path.read_text()) if ids_path.exists() else {}
+used, seen_keys = set(), {}
+for c in cells:
+    first = c.source.splitlines()[0] if c.source else c.cell_type
+    n = seen_keys.get(first, 0)
+    seen_keys[first] = n + 1
+    key = first if n == 0 else f"{first} #{n}"
+    cid = known.get(key) or hashlib.sha1(key.encode()).hexdigest()[:8]
+    while cid in used:
+        cid = hashlib.sha1((cid + key).encode()).hexdigest()[:8]
+    used.add(cid)
+    c["id"] = cid
+    known[key] = cid
+ids_path.write_text(_json.dumps(known, indent=1, ensure_ascii=False) + "\n")
 
 nb = new_notebook(cells=cells)
 nb.metadata = {
