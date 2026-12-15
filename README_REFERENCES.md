@@ -99,10 +99,30 @@ Line numbers are for **v0.33.0** unless marked otherwise.
 | Profiling via `--profiler-config {"profiler": "torch" \| "cuda", "torch_profiler_dir": ...}` plus `POST /start_profile` and `/stop_profile` | `vllm/config/profiler.py:15, 77, 117`; `vllm/engine/arg_utils.py:1908`; `vllm/entrypoints/serve/profile/api_router.py:38, 51` |
 | Log lines grepped: `Model loading took`, `Graph capturing finished`, `KV cache size: N tokens`, `Compiling a graph for ...`, `Dynamo bytecode transform time` | `vllm/v1/worker/gpu/model_runner.py:429, 1164`; `vllm/v1/core/kv_cache_utils.py:1148`; `vllm/compilation/backends.py:418, 1188` |
 
+## Dependencies (checked against PyPI metadata)
+
+| Package | Version installed by the notebook | Why / source |
+|---|---|---|
+| `vllm` | `==0.33.0` | Last release with the torch.compile Qwen3.5 implementation (see above). Requires Python `>=3.11,<3.15` |
+| `torch` | `==2.14.0` (pinned by vLLM) | CUDA 13 build (`nvidia-cudnn-cu13`, `nvidia-cuda-runtime 13.0.96`), so the driver must support CUDA 13. Your Colab A100 already ran this torch under vLLM 0.35 |
+| `triton` | `~=3.8.0` (pinned by torch) | Your run on 3.8.0 confirmed `gdc_wait`, `gdc_launch_dependents`, the `launch_pdl` option and `triton.testing.do_bench` |
+| `transformers` | `>=5.16.1,<5.21.0` (pinned by vLLM) → resolves to 5.20.2 | Qwen3.5 config classes |
+| `flashinfer-python` | `==0.7.2.post1` (pinned by vLLM) | No separate cubin/JIT-cache package to fall out of sync |
+| `lm-eval[api]` | `==0.4.13` | The `local-completions` CLI used in Phase 4 ran with this version. Its `api` extra adds requests, aiohttp, tenacity, tqdm, tiktoken |
+| `pandas`, `IPython` | Colab preinstalled | `pandas` also comes in via `datasets` (an lm-eval dependency) |
+
+- **Resolver check:** `pip install --dry-run --ignore-installed "vllm==0.33.0" "lm-eval[api]==0.4.13"` resolves to one consistent set of 233 packages with no conflicts (torch 2.14.0, triton 3.8.0, transformers 5.20.2, tokenizers 0.23.3, huggingface-hub 2.7.0, numpy 2.4.6, datasets 5.2.0).
+- **`vllm bench serve` imports:** its top-level third-party imports in 0.33.0 are aiohttp, numpy, tqdm, PIL and pybase64, all core vLLM dependencies. `pandas` and `datasets` are optional imports (`vllm/benchmarks/serve.py`, `vllm/benchmarks/datasets/datasets.py`).
+- **CLI flags at v0.33.0:**
+  - `vllm serve`: `--language-model-only` (`vllm/engine/arg_utils.py:1497`), `--host`/`--port` (`vllm/entrypoints/common/cli_args.py:293-295`), `--profiler-config` (`arg_utils.py:1908`).
+  - `vllm bench serve`: `--seed` comes from the shared dataset parser (`datasets.py:1585`, added at `serve.py:1639`).
+- **On-machine check:** the Setup install cell re-checks all of this on the Colab machine itself after installing. Every non-optional requirement of vllm and of lm-eval[api] must be satisfied by the installed versions, and the driver's CUDA version must be at least torch's CUDA build. It prints `[PASS] dependencies` or stops with the unmet items.
+
 ## What was tested here (CPU only, no GPU cells run)
 
 - `nbformat.validate` passes, and every code cell compiles (top-level `await` allowed).
 - **Custom pass:** run on a `make_fx` aten graph of `attn * sigmoid(gate) @ W` with vLLM stubbed out. It replaced exactly 1 site and left broadcast, fp32 and scalar sigmoid uses alone. It pickles, its `uuid()` changes with the tile knobs, and the rewritten graph matches the reference.
 - **`hw.qwen35_impl`:** run against fake vLLM trees laid out like v0.33.0 (compiled) and v0.35.0 (eager NVIDIA package). It must report compiled=True and compiled=False respectively.
 - **State and orchestration:** `STATE.md` round-trip, `require_state`, `require_compiled_stock`, serving parity (with the stock-vs-stock control), the search (resume, parity rejection), log scanning, and report generation, all exercised against fake results JSONs.
+- **Install cell:** run with pip and `nvidia-smi` stubbed. It passes with no reinstall when pins match; it fails and names the package when transformers is too new; it fails when the driver supports only CUDA 12; and it tries `vllm==0.33.0` when 0.35 is installed.
 - **Not tested:** anything that needs a GPU or a real vLLM install (server start, Triton execution, real match counts, benchmarks).

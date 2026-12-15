@@ -96,9 +96,13 @@ print("[PASS] Drive mounted; folder tree ready under", ROOT)
 """)
 
 code(r"""
-# Idempotent install: only installs when vLLM is missing or older than 0.17.0.
-import importlib.metadata as md, subprocess, sys
+# Idempotent install of the pinned stack, then verify every dependency on THIS machine.
+import importlib.metadata as md, importlib.util, pathlib, re, subprocess, sys
+from packaging.requirements import Requirement
 from packaging.version import Version
+
+VLLM_PIN = "0.33.0"     # last release where Qwen3.5 on CUDA is torch.compiled (see the intro)
+LM_EVAL_PIN = "0.4.13"  # the lm_eval CLI flags used in Phase 4 were run with this version
 
 def _v(pkg):
     try:
@@ -106,22 +110,58 @@ def _v(pkg):
     except md.PackageNotFoundError:
         return None
 
-VLLM_PIN = "0.33.0"   # last release where Qwen3.5 on CUDA is torch.compiled (see the intro)
-need_vllm = _v("vllm") != VLLM_PIN
-if need_vllm:
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", f"vllm=={VLLM_PIN}"], check=True)
-if _v("lm_eval") is None:
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "lm-eval[api]"], check=True)
-print("vllm", _v("vllm"), "| torch", _v("torch"), "| triton", _v("triton"), "| lm_eval", _v("lm_eval"))
-if need_vllm:
-    print("vLLM was just installed. If the next cells fail to import torch/vllm, use "
-          "Runtime -> Restart session, then rerun Setup (this cell will skip the install).")
-ok = _v("vllm") is not None and Version(_v("vllm")) >= Version("0.17.0")
-print(f"[{'PASS' if ok else 'FAIL'}] vllm >= 0.17.0 installed (pinned {VLLM_PIN}, found {_v('vllm')})")
-if not ok:
-    raise SystemExit(f"installed vllm {_v('vllm')} is older than 0.17.0")
+need = []
 if _v("vllm") != VLLM_PIN:
-    print(f"[FAIL] vllm {_v('vllm')} != pinned {VLLM_PIN}: Runtime -> Restart session, then rerun this cell")
+    need.append(f"vllm=={VLLM_PIN}")
+if _v("lm_eval") != LM_EVAL_PIN:
+    need.append(f"lm-eval[api]=={LM_EVAL_PIN}")
+if need:
+    # One pip call, so the resolver satisfies vLLM's and lm-eval's constraints together.
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", *need], check=True)
+print("python", sys.version.split()[0], "| vllm", _v("vllm"), "| torch", _v("torch"), "| triton", _v("triton"),
+      "| transformers", _v("transformers"), "| flashinfer", _v("flashinfer-python"), "| lm_eval", _v("lm_eval"))
+if need:
+    print("Packages changed. If a later cell fails to import torch/vllm, use Runtime -> Restart session, "
+          "then rerun Setup (this cell skips the install the second time).")
+
+def unmet(dist, extras=("",)):
+    # requirements of `dist` (for the given extras) that the installed packages don't satisfy
+    bad = []
+    for raw in md.requires(dist) or []:
+        try:
+            req = Requirement(raw)
+        except Exception:
+            continue
+        if req.marker is not None and not any(req.marker.evaluate({"extra": e}) for e in extras):
+            continue
+        have = _v(req.name)
+        if have is None or not req.specifier.contains(have, prereleases=True):
+            bad.append(f"{dist}: needs {req.name}{req.specifier or ''}, installed {have}")
+    return bad
+
+problems = []
+if _v("vllm") != VLLM_PIN:
+    problems.append(f"vllm {_v('vllm')} != pinned {VLLM_PIN}")
+if Version(_v("vllm") or "0") < Version("0.17.0"):
+    problems.append("vllm older than 0.17.0")
+problems += unmet("vllm") + unmet("lm_eval", ("", "api"))
+
+# torch's CUDA build vs the driver, read from torch/version.py without importing torch (no CUDA init).
+spec = importlib.util.find_spec("torch")
+m = re.search(r"^cuda[^=\n]*=\s*'([\d.]+)'", (pathlib.Path(spec.origin).parent / "version.py").read_text(), re.M) if spec else None
+smi = subprocess.run(["nvidia-smi"], capture_output=True, text=True).stdout
+d = re.search(r"CUDA Version:\s*([\d.]+)", smi)
+torch_cuda, driver_cuda = (m.group(1) if m else None), (d.group(1) if d else None)
+print(f"torch CUDA build {torch_cuda} | driver supports CUDA {driver_cuda}")
+if not (torch_cuda and driver_cuda and int(driver_cuda.split('.')[0]) >= int(torch_cuda.split('.')[0])):
+    problems.append(f"driver CUDA {driver_cuda} cannot run torch built for CUDA {torch_cuda}")
+
+for p in problems:
+    print("   -", p)
+print(f"[{'PASS' if not problems else 'FAIL'}] dependencies: vllm=={VLLM_PIN}, lm-eval=={LM_EVAL_PIN}, every "
+      "requirement satisfied, torch CUDA build supported by the driver")
+if problems:
+    raise SystemExit("Fix the dependency problems above (usually: Runtime -> Restart session, rerun this cell).")
 """)
 
 md(r"""
