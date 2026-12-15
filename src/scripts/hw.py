@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import importlib.metadata as md
+import importlib.util
+import os
+import pathlib
 import shutil
 
-from common import DIRS, MIN_VLLM, append_log, gate, run, save_json, update_state
+from common import DIRS, MIN_VLLM, VLLM_PIN, append_log, gate, run, save_json, update_state
 
 
 def _ver(pkg: str) -> str | None:
@@ -23,8 +26,43 @@ def check_vllm_version() -> str:
         raise SystemExit("vllm is not installed. Run the Setup install cell.")
     if Version(v) < Version(MIN_VLLM):
         raise SystemExit(f"vllm {v} is older than the required {MIN_VLLM}. "
-                         f"Run: pip install -U 'vllm>={MIN_VLLM}' and restart the session.")
+                         f"Run the Setup install cell (pins vllm=={VLLM_PIN}) and restart the session.")
+    if v != VLLM_PIN:
+        print(f"NOTE: vllm {v} is installed but this notebook is pinned to {VLLM_PIN}; "
+              "the implementation check below decides whether the compiler phases can work.")
     return v
+
+
+def qwen35_impl(arch: str = "Qwen3_5ForConditionalGeneration") -> dict:
+    """Which Qwen3.5 implementation will this vLLM load on CUDA, and is it torch.compiled?
+
+    Reads the model registry and the resolved source file without importing the
+    model (no GPU work). vLLM <= 0.33 maps the architecture to
+    vllm/model_executor/models/qwen3_5.py (decorated with @support_torch_compile);
+    vLLM >= 0.34 maps it to the package vllm.models.qwen3_5, whose CUDA branch is
+    the eager nvidia/model.py with no @support_torch_compile.
+    """
+    from vllm.model_executor.models import registry
+
+    entry = registry._VLLM_MODELS.get(arch)
+    if entry is None:
+        return {"arch": arch, "found": False, "compiled": False}
+    mod = entry[0] if entry[0].startswith("vllm.") else f"vllm.model_executor.models.{entry[0]}"
+    spec = importlib.util.find_spec(mod)
+    origin = pathlib.Path(spec.origin) if spec and spec.origin else None
+    files = []
+    if origin is not None:
+        files.append(origin)
+        nvidia = origin.parent / "nvidia" / "model.py"
+        if origin.name == "__init__.py" and nvidia.exists():
+            files.append(nvidia)   # the CUDA branch of the hardware-isolated package
+    model_file = files[-1] if files else None
+    src = model_file.read_text() if model_file else ""
+    compiled = "@support_torch_compile" in src
+    return {"arch": arch, "found": True, "module": mod,
+            "model_file": str(model_file) if model_file else None,
+            "compiled": compiled,
+            "eager_hand_fused": mod.startswith("vllm.models.") and not compiled}
 
 
 def detect() -> dict:
@@ -89,12 +127,24 @@ def summary_line(hw: dict) -> str:
 def main() -> dict:
     v = check_vllm_version()
     hw = detect()
+    impl = qwen35_impl()
+    hw["qwen35_impl"] = impl
     print(summary_line(hw))
+    print("Qwen3.5 implementation this vLLM will load:", impl)
     save_json(DIRS["results"] / "hardware.json", hw)
     update_state({"hardware": hw})
     append_log("Hardware", [f"`{k}` = {v}" for k, v in hw.items() if k != "flags"]
                + [f"flags = {hw['flags']}"])
     gate("hardware_allowed", True, f"{hw['gpu_name']} sm_{hw['sm']} vllm {v}")
+    ok = gate("qwen35_impl_is_torch_compiled", impl.get("compiled", False),
+              f"{impl.get('module')} -> {impl.get('model_file')}")
+    if not ok and os.environ.get("CORAL_ALLOW_UNCOMPILED") != "1":
+        raise SystemExit(
+            f"vllm {v} loads Qwen3.5 from {impl.get('model_file')}, which is not torch.compiled "
+            "(vLLM >= 0.34 uses an eager, hand-fused implementation on CUDA). Fusion passes, "
+            "PassConfig and the custom pass cannot take effect, so Phases 2-4 would only measure "
+            f"stock vs stock. Rerun the Setup install cell to get vllm=={VLLM_PIN}, then "
+            "Runtime -> Restart session. (Set CORAL_ALLOW_UNCOMPILED=1 to continue anyway.)")
     return hw
 
 

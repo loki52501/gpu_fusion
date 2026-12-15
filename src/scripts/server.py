@@ -147,7 +147,7 @@ LOG_PATTERNS = {
     # vllm/compilation/backends.py: "Compiling a graph for compile range ... takes %.2f s"
     "inductor_compile": r"Compiling a graph for .* takes ([\d.]+) s",
     "cache_hit": r"Directly load the compiled graph",
-    # vllm/compilation/monitor.py + decorators.py (AOT compile cache, on by default in 0.35)
+    # vllm/compilation/monitor.py + decorators.py (AOT compile cache: on by default with torch >= 2.10)
     "starting_compile": r"Starting torch\.compile",
     "aot_load": r"Directly load AOT compilation",
     # vllm/config/vllm.py _maybe_enable_breakable_cudagraph: compile mode forced to NONE

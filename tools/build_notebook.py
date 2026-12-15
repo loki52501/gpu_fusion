@@ -54,7 +54,9 @@ This notebook runs the full demo from start to finish on a Colab GPU (A100 40/80
 - Latency numbers come only from `vllm bench serve`. Profiler traces are used for kernel **counts** only.
 - The founder report is built only from `results/*.json`.
 
-Source references for every API used here are in `README_REFERENCES.md` in the repo. Each one cites a file and line in vLLM v0.35.0 or v0.17.0, or Triton 3.5.0.
+**Why vLLM is pinned to 0.33.0.** Starting with vLLM **0.34.0**, Qwen3.5 on NVIDIA GPUs runs through a separate *eager, hand-fused* implementation (`vllm/models/qwen3_5/nvidia/model.py`). It has no `@support_torch_compile`, so torch.compile, Inductor and every fusion pass (vLLM's or ours) can never run on it. An earlier A100 run on 0.35 measured stock vs stock for exactly this reason. **0.33.0** is the last release that maps Qwen3.5 to the torch.compile implementation, `vllm/model_executor/models/qwen3_5.py` (with `@support_torch_compile` at L213). It uses the same `torch==2.14.0`. The hardware cell checks which implementation the installed vLLM will load and stops if it isn't compiled.
+
+Source references for every API used here are in `README_REFERENCES.md` in the repo. Each one cites a file and line in vLLM v0.33.0 (the pinned version), v0.35.0 (where it differs), v0.17.0, or Triton 3.5.0.
 """)
 
 code(r"""
@@ -75,7 +77,7 @@ print("[PASS] pre-flight GPU check")
 md(r"""
 ## 0. Setup
 
-**What this does:** mounts Google Drive, installs vLLM (≥ 0.17.0) and `lm_eval`, creates the output folders, writes the helper scripts to `scripts/`, sets cache locations, and loads (or creates) `STATE.md`.
+**What this does:** mounts Google Drive, installs vLLM **0.33.0** (pinned; see above) and `lm_eval`, creates the output folders, writes the helper scripts to `scripts/`, sets cache locations, and loads (or creates) `STATE.md`.
 
 **Why:** a Colab runtime can disappear at any time. Everything that matters lives on Drive. The compile caches (`TORCHINDUCTOR_CACHE_DIR`, `VLLM_CACHE_ROOT`) live there too, so a later run skips recompiling.
 
@@ -104,9 +106,10 @@ def _v(pkg):
     except md.PackageNotFoundError:
         return None
 
-need_vllm = _v("vllm") is None or Version(_v("vllm")) < Version("0.17.0")
+VLLM_PIN = "0.33.0"   # last release where Qwen3.5 on CUDA is torch.compiled (see the intro)
+need_vllm = _v("vllm") != VLLM_PIN
 if need_vllm:
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "vllm>=0.17.0"], check=True)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", f"vllm=={VLLM_PIN}"], check=True)
 if _v("lm_eval") is None:
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "lm-eval[api]"], check=True)
 print("vllm", _v("vllm"), "| torch", _v("torch"), "| triton", _v("triton"), "| lm_eval", _v("lm_eval"))
@@ -114,9 +117,11 @@ if need_vllm:
     print("vLLM was just installed. If the next cells fail to import torch/vllm, use "
           "Runtime -> Restart session, then rerun Setup (this cell will skip the install).")
 ok = _v("vllm") is not None and Version(_v("vllm")) >= Version("0.17.0")
-print(f"[{'PASS' if ok else 'FAIL'}] vllm >= 0.17.0 installed")
+print(f"[{'PASS' if ok else 'FAIL'}] vllm >= 0.17.0 installed (pinned {VLLM_PIN}, found {_v('vllm')})")
 if not ok:
     raise SystemExit(f"installed vllm {_v('vllm')} is older than 0.17.0")
+if _v("vllm") != VLLM_PIN:
+    print(f"[FAIL] vllm {_v('vllm')} != pinned {VLLM_PIN}: Runtime -> Restart session, then rerun this cell")
 """)
 
 md(r"""
@@ -157,6 +162,10 @@ from common import *
 ensure_dirs()
 os.environ.update(vllm_env())          # TORCHINDUCTOR_CACHE_DIR, VLLM_CACHE_ROOT, PYTHONPATH
 os.environ.setdefault("HF_HOME", "/content/hf")   # weights on local disk (fast), not Drive
+import importlib.metadata as _md
+_archived = archive_if_vllm_changed(_md.version("vllm"))
+if _archived:   # never resume or report results produced by another vLLM version
+    print(f"Moved STATE.md, results/ and profiles/ from an older vLLM run to {{_archived}} (nothing deleted).")
 st = load_state()
 if not st:
     save_state({{"created": now(), "model": PRIMARY_MODEL}})
@@ -203,7 +212,7 @@ md(r"""
 
 **Exit gates:** Tier 1 starts in < 45 s and answers `/v1/completions`. The log shows CUDA graphs were captured, and which compile mode vLLM picked. Baseline JSONs are saved, and a top-20 kernel table is written.
 
-> **What the first A100 run found.** vLLM 0.35 on NVIDIA auto-enables *breakable CUDA graphs* for every Qwen3.5 architecture. That sets the compilation mode to NONE, so **stock vLLM does not run torch.compile on this model at all**. The server log says `Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1`. The sources are `vllm/config/vllm.py` L88-97 (`_QWEN3_5_ARCHITECTURES`), L144-176 and L931-955. Without torch.compile there is no Inductor and no fusion pass, built-in or custom. So the stock baseline below is measured exactly as vLLM ships it. Every compiler experiment in Phases 2-4 runs with the documented opt-out `VLLM_USE_BREAKABLE_CUDAGRAPH=0`. The extra `stock_compiled` row in Phase 2 measures what turning compile back on costs or gains by itself.
+> **What earlier A100 runs found.** On vLLM 0.35 the stock log never showed torch.compile. vLLM 0.34+ loads Qwen3.5 on CUDA from an eager, hand-fused implementation with no `@support_torch_compile`, and auto-enables breakable CUDA graphs for it. Setting `VLLM_USE_BREAKABLE_CUDAGRAPH=0` only changes the CUDA-graph mode; the model still isn't compiled. That's why every "tuned" number in those runs was stock. On the pinned 0.33.0, stock vLLM compiles Qwen3.5 (VLLM_COMPILE, -O2). The gate below **requires** `torch.compile` in the stock log, and Phases 2-4 refuse to run without it.
 
 > The first Tier 1 start compiles from scratch and is usually slower than 45 s. The cell records that cold time, restarts once from the warm compile cache on Drive, and gates on the warm time. Both times go into `STATE.md`.
 """)
@@ -248,12 +257,12 @@ CONC = st["hardware"]["flags"]["concurrencies"]
 out = phases.tier2_sweep("phase1_baseline", PORT_STOCK, cc=None, concurrencies=CONC)
 scan = out["log_scan"]
 print(bench.table({f"stock c={c}": r for c, r in out["results"].items()}))
-if scan["breakable_cudagraph"] and not scan["torch_compile_ran"]:
-    print("INFO: vLLM auto-enabled breakable CUDA graphs for Qwen3.5 -> compile mode NONE (no torch.compile). "
-          "Stock baseline kept as shipped; compile-based phases use VLLM_USE_BREAKABLE_CUDAGRAPH=0.")
-g1 = gate("phase1_compile_mode_identified", scan["torch_compile_ran"] or scan["breakable_cudagraph"],
+g1 = gate("phase1_torch_compile_ran", scan["torch_compile_ran"],
           f"torch.compile ran={scan['torch_compile_ran']} ({scan['torch_compile_s']} s), "
           f"breakable CUDA graphs auto-enabled={scan['breakable_cudagraph']}")
+if not g1:
+    print("Stock vLLM did not torch.compile Qwen3.5: Phases 2-4 will refuse to run (they would be stock vs stock). "
+          "Check the hardware cell's 'Qwen3.5 implementation' line and install the pinned vLLM.")
 g2 = gate("phase1_cudagraphs_captured", scan["cudagraphs_captured"], "found 'Graph capturing finished' in server log")
 g3 = gate("phase1_baseline_saved", all((DIRS["results"] / f"phase1_baseline_c{c}.json").exists() for c in CONC))
 update_state({"phase1": {"stock_cmd": out["server"]["cmd"], "concurrencies": CONC, "log_scan": scan}})
@@ -292,7 +301,7 @@ md(r"""
 2. **Some fusions do nothing on this model.** `fuse_norm_quant`, `fuse_act_quant` and `fuse_attn_quant` merge a norm, activation or attention op with an **FP8** quantize step. Qwen3.5-0.8B runs in BF16, so there is nothing for them to match. We log that instead of claiming a win.
 3. **QK-Norm + RoPE fusion** (`enable_qk_norm_rope_fusion`) is off by default and only tested on sm90/sm100. We run it ON and OFF and read the logged match count. Our guess is 0 matches on Qwen3.5, for two reasons. Its pattern is traced with a cos/sin cache as wide as the whole head, but Qwen3.5 rotates only 64 of each head's 256 dims (*partial RoPE*). And on CUDA, Qwen3.5 already calls its own fused Triton kernel, `fused_qk_rmsnorm_rope_gate`, so the unfused pattern never shows up in the graph. The match count settles it.
 
-**Compile has to be switched back on first.** For Qwen3.5, stock vLLM 0.35 runs without torch.compile (see the Phase 1 note). So every row below except `stock` sets `VLLM_USE_BREAKABLE_CUDAGRAPH=0`. `stock_compiled` is that opt-out alone, with no other change. The winner still has to beat **true stock**.
+**Every row must really compile.** Each server log is checked for torch.compile. A row without it is marked invalid (its setting was inert) and can't win.
 
 **Other knobs:**
 - `compile_sizes [1,2,4,8,16]`: build exact-shape kernels for small decode batches.
@@ -304,8 +313,9 @@ md(r"""
 """)
 code(r"""
 # 2a. Print the real PassConfig and build Phase 2 configs from fields that exist
-import passcfg
-importlib.reload(passcfg)
+import passcfg, phases
+importlib.reload(passcfg); importlib.reload(phases)
+phases.require_compiled_stock()      # stop if stock vLLM did not torch.compile the model
 st = require_state("hardware")
 intro = passcfg.introspect(print_source=True)
 configs, notes = passcfg.build_phase2_configs(intro, st["hardware"]["flags"]["fp8"], str(DIRS["profiles"] / "fx_dump"))
@@ -351,7 +361,8 @@ base = [r["median_tpot_ms"] for r in rows if r["name"] in ("phase2_stock", "phas
 stock_tpot = min(base)
 noise = (max(base) - min(base)) / stock_tpot if len(base) == 2 else 0.0
 threshold = max(0.02, noise)
-cands = [r for r in rows if r.get("median_tpot_ms") and not r["name"].startswith("phase2_stock")]
+cands = [r for r in rows if r.get("median_tpot_ms") and r.get("compile_ok")
+         and not r["name"].startswith("phase2_stock")]
 best = min(cands, key=lambda r: r["median_tpot_ms"]) if cands else None
 win = best if best and best["median_tpot_ms"] < stock_tpot * (1 - threshold) else None
 qk_on = next((r for r in rows if r["name"] == "phase2_enable_qk_norm_rope_fusion=on"), None)
@@ -364,12 +375,9 @@ save_json(DIRS["results"] / "phase2_summary.json", summary)
 qk_sites = ((qk_on or {}).get("probe_scan") or {}).get("qk_norm_rope_sites", 0)
 print(f"\nstock TPOT {stock_tpot:.3f} ms | noise {noise:.1%} | threshold {threshold:.1%} | winner: {summary['winner']}")
 print(f"QK-norm-rope fusion ON matched {qk_sites} site(s) on Qwen3.5 (partial RoPE 64/256).")
-sc = next((r for r in rows if r["name"] == "phase2_stock_compiled"), {})
-print(f"torch.compile back on (stock_compiled): {sc.get('median_tpot_ms')} ms vs true stock {stock_tpot:.3f} ms; "
-      f"compile ran in that server: {sc.get('log_scan', {}).get('torch_compile_ran')}")
-gate("phase2_compiled_rows_really_compiled",
-     all(r.get("log_scan", {}).get("torch_compile_ran") for r in rows if r.get("env") and not r.get("error")),
-     "every row with VLLM_USE_BREAKABLE_CUDAGRAPH=0 shows torch.compile in its log")
+started = [r for r in rows if "compile_ok" in r]
+gate("phase2_all_rows_compiled", bool(started) and all(r["compile_ok"] for r in started),
+     f"{sum(r['compile_ok'] for r in started)}/{len(started)} servers show torch.compile in their log")
 gate("phase2_tier1_sweep_done", len(rows) == len(cfg) + 1, f"{len(rows)} runs")
 gate("phase2_qk_norm_rope_ab_measured", qk_on is not None and qk_off is not None, f"ON sites={qk_sites}")
 update_state({"phase2": {"winner": summary["winner"], "winner_cc": summary["winner_cc"],
@@ -390,7 +398,7 @@ if dcc is None:
 else:
     assert_clean_gpu("fx dump")
     info = server.start_tier1("phase2_fx_dump", compilation_config=dcc,
-                              env_extra=with_compile({"VLLM_DISABLE_COMPILE_CACHE": "1"}))
+                              env_extra={"VLLM_DISABLE_COMPILE_CACHE": "1"})
     server.stop_server(info)
     dscan = server.scan_log(info["log"])["summary"]
     print("dump run log scan:", dscan)
@@ -439,7 +447,7 @@ else:
 md(r"""
 ## 3. Phase 3: a custom fusion pass
 
-**Target, and why it is not covered already.** Each Gated Attention layer in Qwen3.5 computes `attn_output * sigmoid(gate)` before the output projection. vLLM 0.35 has a model-level switch for a fused version of this, `use_fused_output_gate`. But it is set to `False` in `Qwen3NextAttention.__init__` and nothing ever turns it on. The QK-norm + RoPE part, in contrast, is already one Triton kernel on CUDA. So the output gate is the piece of the attention block that vLLM's built-ins leave unfused. Phase 2's FX dump (`aten.sigmoid` count > 0) confirms it is in the compiled graph.
+**Target, and why it is not covered already.** Each Gated Attention layer in Qwen3.5 computes `attn_output * sigmoid(gate)` before the output projection. In the pinned vLLM 0.33.0 this is a plain `attn_output * torch.sigmoid(gate)` inside the compiled region (`qwen3_next.py:467`). The QK-norm + RoPE + gate split before it is already one Triton kernel on CUDA (`fused_qk_rmsnorm_rope_gate`). So the output gate is the part of the attention block that vLLM's built-in passes leave to Inductor's generic fusion. Phase 2's FX dump (`aten.sigmoid` count > 0) confirms it is in the graph. Independent confirmation that it's worth fusing: vLLM 0.34+ fuses exactly this by hand (`use_fused_output_gate = True` with its `fused_sigmoid_gate_mul` Triton kernel, in `vllm/models/qwen3_5/nvidia/model.py:348`). The honest bar for our pass is **Inductor's own fusion**, which the microbenchmark measures as `inductor_us`.
 
 **What we build:**
 - `passes/fused_op.py`: a Triton kernel that computes `x * sigmoid(g)` in fp32 registers, registered as the PyTorch op `torch.ops.coral.sigmoid_gate_mul`. Tile size and warps come from env vars, so Phase 4 can search them.
@@ -456,7 +464,7 @@ So we use `{"inductor_passes": {"post_grad_custom_post_pass": "custom_pass.CUSTO
 
 **Bad-tile control:** BLOCK_SIZE=32 with num_warps=32 (1024 threads per 32 elements). It should still pass parity and be **slower**. That shows the benchmark can catch a bad kernel.
 
-**Compile must be on.** The pass lives inside torch.compile, so every custom run sets `VLLM_USE_BREAKABLE_CUDAGRAPH=0` (see the Phase 1 note). Each run is compared two ways. Against `base_compiled` (same config, pass off) it shows the pass's own effect. Against true `stock` it is the claim that matters to a user.
+**Compile must be on.** The pass lives inside torch.compile, so each custom-pass server must show torch.compile in its log (gated). It's compared against `base`, the Phase 2 winner without the pass (that's stock when nothing won). That shows the pass's own effect.
 
 **Exit gates:** kernel parity PASS, torch.compile ran, match count > 0 in the server log, Tier 1 numbers for every variant, and temperature=0 parity on Tier 2 before any claim.
 """)
@@ -469,8 +477,9 @@ code(rf"""
 """)
 code(r"""
 # 3a. What does the installed stack support? (custom-pass hook + Triton PDL)
-import passcfg, subprocess
-importlib.reload(passcfg)
+import passcfg, subprocess, phases
+importlib.reload(passcfg); importlib.reload(phases)
+phases.require_compiled_stock()
 st = require_state("hardware")
 hook = passcfg.custom_pass_hook_key()
 print("custom pass hook:", hook)
@@ -525,24 +534,23 @@ code(r"""
 import copy
 st = require_state("phase3.kernel_parity", "phase2.winner")
 base_cc = st["phase2"]["winner_cc"]
-base_env = with_compile(st["phase2"].get("winner_env"))   # the pass needs torch.compile on
+base_env = st["phase2"].get("winner_env") or {}
 
 def with_hook(cc):
     out = copy.deepcopy(cc) if cc else {}
     out.setdefault("inductor_passes", {}).update(st["phase3"]["cc_hook"]["inductor_passes"])
     return out
 
-runs = [("stock", None, {}),
-        ("base_compiled", base_cc, base_env),
+runs = [("base", base_cc, base_env),
         ("custom", with_hook(base_cc), {**base_env, "CORAL_BLOCK": 1024, "CORAL_WARPS": 4, "CORAL_PDL": 0}),
         ("badtile", with_hook(base_cc), {**base_env, "CORAL_BLOCK": 32, "CORAL_WARPS": 32, "CORAL_PDL": 0})]
 if st["phase3"]["pdl_enabled"] and st["phase3"]["kernel_parity"].get("pdl"):
-    runs.insert(3, ("custom_pdl", with_hook(base_cc), {**base_env, "CORAL_BLOCK": 1024, "CORAL_WARPS": 4, "CORAL_PDL": 1}))
+    runs.insert(2, ("custom_pdl", with_hook(base_cc), {**base_env, "CORAL_BLOCK": 1024, "CORAL_WARPS": 4, "CORAL_PDL": 1}))
 else:
     print("PDL skipped: requires sm_90+")
 rows = []
 for name, cc, env in runs:
-    if name not in ("stock", "base_compiled") and not st["phase3"]["kernel_parity"].get("default"):
+    if name != "base" and not st["phase3"]["kernel_parity"].get("default"):
         print(f"skip {name}: kernel parity failed"); continue
     row = phases.tier1_bench(f"phase3_{name}", cc, env=env, result_name=f"phase3_tier1_{name}.json", fresh_compile=True)
     m = row.get("log_scan", {}).get("coral_matches", 0)
@@ -563,17 +571,16 @@ if not g_match:
 if "badtile" in by and "custom" in by and by["badtile"].get("median_tpot_ms") and by["custom"].get("median_tpot_ms"):
     gate("phase3_badtile_slower_tier1", by["badtile"]["median_tpot_ms"] > by["custom"]["median_tpot_ms"],
          f"bad {by['badtile']['median_tpot_ms']:.3f} vs custom {by['custom']['median_tpot_ms']:.3f} ms")
-bt = by.get("stock", {}).get("median_tpot_ms")
-bc = by.get("base_compiled", {}).get("median_tpot_ms")
-best = min((r for k, r in by.items() if k in ("custom", "custom_pdl") and r.get("median_tpot_ms")),
-           key=lambda r: r["median_tpot_ms"], default=None)
+bt = by.get("base", {}).get("median_tpot_ms")
+best = min((r for k, r in by.items() if k in ("custom", "custom_pdl") and r.get("median_tpot_ms")
+            and r.get("compile_ok")), key=lambda r: r["median_tpot_ms"], default=None)
 thr = max(0.02, st["phase2"].get("noise_frac", 0.0))
 wins = bool(g_match and best and bt and best["median_tpot_ms"] < bt * (1 - thr))
-if best and bc:
-    print(f"pass effect vs base_compiled: {100 * (best['median_tpot_ms'] / bc - 1):+.1f}% TPOT; "
-          f"vs true stock: {100 * (best['median_tpot_ms'] / bt - 1):+.1f}% TPOT" if bt else "")
+if best and bt:
+    print(f"pass effect vs base ({'stock' if not base_cc and not base_env else st['phase2']['winner']}): "
+          f"{100 * (best['median_tpot_ms'] / bt - 1):+.1f}% median TPOT (threshold -{thr:.1%})")
 summary = {"rows": rows, "base_cc": base_cc, "base_env": base_env, "matches": matches, "threshold_frac": thr,
-           "stock_median_tpot_ms": bt, "base_compiled_median_tpot_ms": bc,
+           "base_median_tpot_ms": bt,
            "winner": best["name"] if wins else "base", "winner_cc": best["cc"] if wins else base_cc,
            "winner_env": best["env"] if wins else {}}
 save_json(DIRS["results"] / "phase3_summary.json", summary)
@@ -621,7 +628,8 @@ writefile("demo/live_compare.py")
 code(r"""
 # 4a. Evolutionary search (10-12 candidates), each gated by test_parity.py, ranked by Tier 1 TPOT
 import search
-importlib.reload(search)
+importlib.reload(search); importlib.reload(phases)
+phases.require_compiled_stock()
 st = require_state("phase3.cc_hook", "phase2.winner")
 pass_key = list(st["phase3"]["cc_hook"]["inductor_passes"])[0]
 qk_ok = "enable_qk_norm_rope_fusion" in st["phase2"].get("pass_config_fields", [])
@@ -709,7 +717,7 @@ if RUN_LM_EVAL:
         try:
             p = run(["lm_eval", "--model", "local-completions", "--tasks", "gsm8k", "--limit", "50",
                      "--model_args", f"model={st['model']},base_url=http://127.0.0.1:{port}/v1/completions,"
-                                     "num_concurrent=8,tokenized_requests=False,max_retries=3",
+                                     "num_concurrent=1,tokenized_requests=False,max_retries=3",   # 1 = deterministic batching
                      "--gen_kwargs", "temperature=0", "--output_path", str(out_dir)], timeout=3600)
         finally:
             phases.stop_server(info)

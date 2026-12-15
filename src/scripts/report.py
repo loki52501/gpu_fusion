@@ -45,14 +45,20 @@ def build(gpu_hourly_usd: float | None = None, out_path: pathlib.Path | None = N
               f"- vLLM {hw['vllm']}, torch {hw['torch']}, triton {hw['triton']} [{hwn}]", ""]
 
     scan, scann = _j("phase1_baseline_server_log_scan.json")
-    if scan:
-        used.append(scann)
-        sm = scan.get("summary", {})
-        L += ["## Compile mode of the stock baseline",
-              f"- torch.compile ran: {sm.get('torch_compile_ran')}; breakable CUDA graphs auto-enabled: "
-              f"{sm.get('breakable_cudagraph')}; CUDA graphs captured: {sm.get('cudagraphs_captured')} [{scann}]",
-              "- If breakable CUDA graphs were auto-enabled, vLLM ran Qwen3.5 without torch.compile, so "
-              "compiler passes only take effect in runs with VLLM_USE_BREAKABLE_CUDAGRAPH=0.", ""]
+    hwq = (hw or {}).get("qwen35_impl")
+    if scan or hwq:
+        L.append("## Compile mode of the stock baseline")
+        if hwq:
+            L.append(f"- Qwen3.5 implementation loaded: `{hwq.get('module')}` "
+                     f"(torch.compiled: {hwq.get('compiled')}) [{hwn}]")
+        if scan:
+            used.append(scann)
+            sm = scan.get("summary", {})
+            L.append(f"- torch.compile ran: {sm.get('torch_compile_ran')}; breakable CUDA graphs "
+                     f"auto-enabled: {sm.get('breakable_cudagraph')}; CUDA graphs captured: "
+                     f"{sm.get('cudagraphs_captured')} [{scann}]")
+        L += ["- If torch.compile did not run, every compiler setting was inert and no tuned number "
+              "below can be attributed to the compiler.", ""]
 
     par2, par2n = _j("phase2_serving_parity.json")
     par3, par3n = _j("phase3_serving_parity.json")

@@ -1,11 +1,13 @@
 """Fused sigmoid output gate for Qwen3.5 Gated Attention: out = x * sigmoid(gate).
 
-Why this op: in vLLM's Qwen3NextAttention.forward (reused by Qwen3.5) the
-attention output is gated with `attn_output * torch.sigmoid(gate)` unless
-`use_fused_output_gate` is True, and in vLLM 0.35.0 nothing ever sets it True
-(it is initialised False in __init__). The QK-norm+RoPE part is already a single
-Triton kernel on CUDA (fused_qk_rmsnorm_rope_gate), so the output gate is the
-piece of the Gated Attention block the built-in fusions leave unfused.
+Why this op: in the torch.compile implementation of Qwen3.5 (vLLM <= 0.33,
+vllm/model_executor/models/qwen3_next.py:467 at v0.33.0) the attention output is
+gated with a plain `attn_output * torch.sigmoid(gate)`. The QK-norm+RoPE+gate
+split before it is already one Triton kernel on CUDA (fused_qk_rmsnorm_rope_gate),
+so the output gate is the piece of the Gated Attention block that vLLM's fusion
+passes leave to Inductor's generic pointwise fusion. vLLM >= 0.34 hand-fuses the
+same thing (use_fused_output_gate = True, vllm/models/qwen3_5/nvidia/model.py:348)
+in an eager, uncompiled implementation, which is why this notebook pins 0.33.0.
 
 Tunables come from env vars so Phase 4 can search them without code changes:
   CORAL_BLOCK  (default 1024)  elements per program along the hidden dim

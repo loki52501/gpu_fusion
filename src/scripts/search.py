@@ -66,9 +66,7 @@ def candidate_config(c: dict, base_cc: dict | None, pass_key: str) -> tuple[dict
         cc.setdefault("pass_config", {})["enable_qk_norm_rope_fusion"] = c["qk_norm_rope"]
     if c["custom_pass"]:
         cc.setdefault("inductor_passes", {})[pass_key] = "custom_pass.CUSTOM_FUSION_PASS"
-    # every candidate needs torch.compile on (Qwen3.5 defaults to compile mode NONE in vLLM 0.35)
-    env = {"VLLM_USE_BREAKABLE_CUDAGRAPH": "0",
-           "CORAL_BLOCK": c["block"], "CORAL_WARPS": c["warps"], "CORAL_PDL": c["pdl"]}
+    env = {"CORAL_BLOCK": c["block"], "CORAL_WARPS": c["warps"], "CORAL_PDL": c["pdl"]}
     return (cc or None), env
 
 

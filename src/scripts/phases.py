@@ -56,7 +56,24 @@ def tier1_bench(name: str, cc: dict | None, env: dict | None = None, timeout_s: 
     finally:
         stop_server(info)
     row["log_scan"] = scan_log(info["log"])["summary"]
+    # A row whose server never ran torch.compile measured the uncompiled model: any
+    # compiler setting in it was inert, so it must not be ranked or promoted.
+    row["compile_ok"] = bool(row["log_scan"].get("torch_compile_ran"))
+    if not row["compile_ok"]:
+        row["error"] = "torch.compile did not run in this server (config was inert)"
     return row
+
+
+def require_compiled_stock() -> None:
+    """Stop Phases 2-4 if Phase 1 showed stock vLLM did not torch.compile the model."""
+    g = load_state().get("gates", {}).get("phase1_torch_compile_ran")
+    if g is None:
+        raise SystemExit("Run Phase 1 first: it checks that stock vLLM torch.compiles Qwen3.5.")
+    if not g["ok"]:
+        raise SystemExit(
+            "Phase 1 found that stock vLLM did NOT run torch.compile on Qwen3.5 "
+            f"({g['detail']}). Every compiler experiment would be inert (stock vs stock). "
+            "Install the pinned vLLM from Setup, restart the session, and rerun Phase 1.")
 
 
 def _gpu_util_for(colocated: bool):

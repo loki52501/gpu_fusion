@@ -3,98 +3,106 @@
 Each API the notebook depends on was checked against real source before it was used.
 Pinned versions:
 
-- **vLLM v0.35.0** (latest release, commit `4cc0dd4cb95e7cbe783e2532778520cfda95b914`). Base URL:
+- **vLLM v0.33.0** is the version the notebook installs (`vllm==0.33.0`; its wheel requires `torch==2.14.0`). Base URL:
+  `https://github.com/vllm-project/vllm/blob/v0.33.0/`
+- **vLLM v0.35.0** (commit `4cc0dd4`) is cited only where it differs, which is why the notebook is pinned. Base URL:
   `https://github.com/vllm-project/vllm/blob/v0.35.0/`
-- **vLLM v0.17.0** (the minimum required version), to check that field names and loading behaviour hold across the supported range. Base URL:
-  `https://github.com/vllm-project/vllm/blob/v0.17.0/`
-- **Triton 3.5.0** (wheel contents, paths are relative to site-packages). The PDL checks were also run on Triton 3.9.0.
+- **vLLM v0.17.0** is the minimum in the project spec. It is used to check that field names and pass loading hold across the range.
+- **Triton 3.5.0** (wheel contents). The PDL checks were also run on Triton 3.8.0 / 3.9.0.
 - **Qwen/Qwen3.5-0.8B** `config.json` on the Hugging Face Hub.
 
-Line numbers below are for v0.35.0 unless marked otherwise.
+Line numbers are for **v0.33.0** unless marked otherwise.
 
-## Model facts (correction 1)
-
-| Claim | Source |
-|---|---|
-| 24 layers = 6 × (3 `linear_attention` + 1 `full_attention`) | HF `Qwen/Qwen3.5-0.8B/config.json`: `text_config.layer_types`, `full_attention_interval: 4`, `num_hidden_layers: 24` |
-| Layer *i* is built from `config.layer_types[i]`, so 4 layers = 3 Gated DeltaNet + 1 Gated Attention | `vllm/model_executor/models/qwen3_5.py:265` |
-| `linear_attention` → `QwenGatedDeltaNetAttention`, `full_attention` → `Qwen3NextAttention` | `vllm/model_executor/models/qwen3_5.py:148-166` |
-| head_dim 256, `partial_rotary_factor 0.25` → rotary dim 64; 8 Q heads / 2 KV heads; `attn_output_gate: true`; BF16 | HF config `text_config` |
-| Nested `--hf-overrides` dicts are merged into sub-configs after loading (so `{"text_config": {...}}` is tried first) | `vllm/config/model.py:657-668` |
-| `--language-model-only` exists | `vllm/config/multimodal.py:330` |
-| Qwen3.5 norms are Gemma-style (`weight + 1`) | `vllm/model_executor/models/qwen3_5.py:46`, `vllm/model_executor/layers/layernorm.py` `GemmaRMSNorm.forward_native` |
-
-## PassConfig fields (corrections 2 and 3)
+## Why the earlier A100 runs measured stock vs stock, and the fix
 
 | Claim | Source |
 |---|---|
-| v0.35 fields: `fuse_norm_quant`, `fuse_act_quant`, `fuse_attn_quant`, `eliminate_noops`, `fuse_allreduce_rms`, `enable_qk_norm_rope_fusion`, `fuse_rope_kvcache_cat_mla`, ROCm-only `fuse_act_padding`, `fuse_mla_dual_rms_norm`, `fuse_rope_kvcache`, `fuse_qk_norm_rope_kvcache` | `vllm/config/compilation.py:256-301` |
-| v0.17 has a different set (e.g. `enable_sp`, `fuse_gemm_comms`, no `fuse_rope_kvcache_cat_mla`). Hence the runtime introspection | v0.17.0 `vllm/config/compilation.py:102-138` |
-| `fuse_norm_quant` = "Fuse the custom RMSNorm + quant ops", `fuse_act_quant` = "SiluMul + quant". Only FP8 quant ops are matched, so these are no-ops on BF16 | `vllm/config/compilation.py:270-273`; warning text "RMSNorm/SiluMul + quant (fp8) fusion" at `:371-374` |
-| ROCm-only fields are force-disabled on CUDA | `vllm/config/compilation.py:398-428` |
-| Enabled fusions are logged as `Enabled custom fusions: ...` (grepped by `server.scan_log`) | `vllm/config/compilation.py:430-448` |
-| `compile_sizes`, `inductor_compile_config`, `inductor_passes`, `cudagraph_capture_sizes`, `debug_dump_path`, `mode` | `vllm/config/compilation.py:718, 738, 742, 802, 577, 563` |
-| `debug_dump_path` gets a `rank_{tp}_dp_{dp}` subfolder | `vllm/config/vllm.py:3094-3104` |
+| In **v0.34.0 and later**, the registry maps `Qwen3_5ForConditionalGeneration` to the package `vllm.models.qwen3_5`. In **v0.17.0-v0.33.0** it maps to `qwen3_5`, i.e. `vllm/model_executor/models/qwen3_5.py` | v0.35.0 `vllm/model_executor/models/registry.py:636-639`; v0.33.0 `registry.py:617` (checked at every minor tag from v0.17.0 to v0.35.0) |
+| On CUDA, `vllm.models.qwen3_5` imports `nvidia/model.py`, described as "eager + breakable CUDA-graph modelling code with explicit fused kernels". Only non-CUDA/ROCm/XPU platforms keep the torch.compile implementation | v0.35.0 `vllm/models/qwen3_5/__init__.py:1-26` |
+| That NVIDIA implementation has **no `@support_torch_compile`** (0 occurrences in the file). `class Qwen3_5Model(nn.Module, EagleModelMixin)` is a plain module, so no `--compilation-config`, PassConfig field, env var or custom Inductor pass can run on it | v0.35.0 `vllm/models/qwen3_5/nvidia/model.py:487` |
+| It also sets `self.self_attn.use_fused_output_gate = True` for every attention layer, i.e. it hand-fuses the output gate with vLLM's `fused_sigmoid_gate_mul` | v0.35.0 `vllm/models/qwen3_5/nvidia/model.py:348` |
+| v0.35 also auto-enables breakable CUDA graphs for the Qwen3.5 architectures, which forces compile mode NONE. `VLLM_USE_BREAKABLE_CUDAGRAPH=0` only undoes that part, and the model above still isn't compiled. That's why the second run still showed no torch.compile | v0.35.0 `vllm/config/vllm.py:88-97, 144-176, 931-955` |
+| In **v0.33.0**, Qwen3.5 is **not** in the breakable-CUDA-graph default set (it lists DeepSeek-V4, Qwen4Exp and others) | v0.33.0 `vllm/config/vllm.py:76-109, 113-128`; `_maybe_enable_breakable_cudagraph` at `:842-866` |
+| In v0.33.0, `Qwen3_5Model` is decorated with `@support_torch_compile`, so stock vLLM compiles it (VLLM_COMPILE, -O2) | v0.33.0 `vllm/model_executor/models/qwen3_5.py:213-223` |
+| `monitor_torch_compile` only logs `torch.compile took ...` in VLLM_COMPILE mode, so a missing line means the model was not compiled | v0.33.0 `vllm/compilation/monitor.py:20, 40, 55-62` |
 
-## QK-Norm + RoPE fusion (correction 4)
+**Corrections to earlier statements.** Two things I said before were wrong:
+- "Nothing in vLLM 0.35 sets `use_fused_output_gate` True." False: `nvidia/model.py:348` does. My source checkout had left out `vllm/models/`.
+- "`VLLM_USE_BREAKABLE_CUDAGRAPH=0` restores torch.compile." False on 0.34+, for the reason in the table above.
 
-| Claim | Source |
-|---|---|
-| `enable_qk_norm_rope_fusion` is off by default (v0.17: `= False`; v0.35: `None`, resolved by the optimization level) | v0.17.0 `vllm/config/compilation.py:132`; v0.35 `:280` |
-| It adds `SplitCoalescingPass` + `QKNormRoPEFusionPass` | `vllm/compilation/passes/pass_manager.py:257-259` |
-| Supported head dims are (64, 128, 256), and the pattern is traced with a cos/sin cache of width `head_dim` (full rotary) | `vllm/compilation/passes/fusion/qk_norm_rope_fusion.py:31, 87-92`; `matcher_utils.py:128` |
-| Match count is logged at DEBUG as `Fused QK Norm+RoPE on %s sites` | `vllm/compilation/passes/fusion/qk_norm_rope_fusion.py:269` |
-| On CUDA, Qwen3.5 attention already calls `fused_qk_rmsnorm_rope_gate` (split + QK-RMSNorm + partial NeoX RoPE + gate) directly, so the unfused pattern is not in the graph | `vllm/model_executor/models/qwen3_next.py:380-404, 420-446` |
-| The **output gate** stays unfused: `use_fused_output_gate = False`, and no code in v0.35 sets it True (`grep -rn use_fused_output_gate vllm/` finds only the init and the check) | `vllm/model_executor/models/qwen3_next.py:405-407, 478-481` |
-| The same `sigmoid(gate)` → `attn_output * gate` sequence exists in v0.17 | v0.17.0 `vllm/model_executor/models/qwen3_next.py:942-943` |
+**The fix:** pin `vllm==0.33.0`. The hardware cell reads the registry and the resolved model file and stops if the implementation isn't torch.compiled (`hw.qwen35_impl`). Phase 1 gates `phase1_torch_compile_ran` on the stock log, and Phases 2-4 call `phases.require_compiled_stock()` and refuse to run without it. Any Tier 1 row whose server log shows no torch.compile is marked invalid and can't win.
 
-## Why the first A100 run showed no compiler effect (fixed)
+## Model facts
 
 | Claim | Source |
 |---|---|
-| All Qwen3.5 architectures (`Qwen3_5ForConditionalGeneration` included) are in vLLM 0.35's breakable-CUDA-graph default set on CUDA | `vllm/config/vllm.py:88-97, 144-176` |
-| When enabled (logged as `Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1. Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to opt out.`), it sets `compilation_config.mode = CompilationMode.NONE`, so there is no torch.compile, no Inductor and no fusion passes | `vllm/config/vllm.py:931-955` |
-| With mode NONE, `monitor_torch_compile` logs nothing (it only logs in `VLLM_COMPILE` mode), which is why `torch.compile took` was never found and `debug_dump_path` wrote 0 files | `vllm/compilation/monitor.py:15-60` |
-| Opt-out env var | `vllm/envs.py:787-789` |
-| vLLM 0.35 also uses an AOT compile cache by default (`Directly load AOT compilation`); `VLLM_DISABLE_COMPILE_CACHE=1` turns it off | `vllm/envs.py:404-411`; `vllm/compilation/decorators.py:288-326, 551-600` |
+| 24 layers = 6 × (3 `linear_attention` + 1 `full_attention`); head_dim 256; `partial_rotary_factor 0.25` → rotary dim 64; 8 Q / 2 KV heads; `attn_output_gate: true`; BF16 | HF `Qwen/Qwen3.5-0.8B/config.json` (`text_config`) |
+| Layer *i* is built from `config.layer_types[i]`, so 4 layers = 3 Gated DeltaNet + 1 Gated Attention | `vllm/model_executor/models/qwen3_5.py:259` |
+| `linear_attention` → `QwenGatedDeltaNetAttention`, `full_attention` → `Qwen3NextAttention` | `vllm/model_executor/models/qwen3_5.py:150, 158` |
+| Norms are Gemma-style (`weight + 1`) | `vllm/model_executor/models/qwen3_5.py:49` |
+| `--language-model-only` sets all modality limits to 0, so the vision tower inside `_mark_tower_model` is skipped | `vllm/config/multimodal.py:304`; `qwen3_5.py:513` |
+| Nested `--hf-overrides` dicts are merged into sub-configs (so `{"text_config": {...}}` is tried first) | `vllm/config/model.py:625-629` |
 
-The notebook keeps true stock (no env) as the baseline. It runs every compiler experiment with `VLLM_USE_BREAKABLE_CUDAGRAPH=0`, and gates that torch.compile actually ran in those servers.
+## The Phase 3 target in the pinned version
+
+| Claim | Source |
+|---|---|
+| On CUDA the split + QK-RMSNorm + partial RoPE + gate copy is one Triton kernel, `fused_qk_rmsnorm_rope_gate`. It returns `(q, k, gate)`, "all contiguous (n_tokens, heads * head_dim)" | `vllm/model_executor/models/qwen3_next.py:388, 415`; `vllm/model_executor/layers/fused_qk_norm_rope.py:138, 171` |
+| The output gate stays a plain `attn_output * torch.sigmoid(gate)` in the compiled region | `vllm/model_executor/models/qwen3_next.py:465-467` |
+| Attention returns a 2D `(num_tokens, num_heads * head_size)` view, so both operands are equal-shape contiguous 2D bf16, which is what `CustomFusionPass._eligible` requires | `vllm/model_executor/layers/attention/attention.py:532, 584` |
+
+## PassConfig fields
+
+| Claim | Source |
+|---|---|
+| v0.33 fields: `fuse_norm_quant`, `fuse_act_quant`, `fuse_attn_quant`, `eliminate_noops`, `fuse_allreduce_rms`, `enable_qk_norm_rope_fusion`, `fuse_rope_kvcache_cat_mla`, plus ROCm-only `fuse_act_padding`, `fuse_mla_dual_rms_norm`, `fuse_rope_kvcache`, `fuse_qk_norm_rope_kvcache` | `vllm/config/compilation.py:114-181` |
+| v0.17 has a different set (e.g. `enable_sp`, `fuse_gemm_comms`). Hence the runtime introspection | v0.17.0 `vllm/config/compilation.py:102-138` |
+| The quant fusions are FP8-only ("RMSNorm/SiluMul + quant (fp8) fusion"), so they are no-ops on BF16 | `vllm/config/compilation.py:128, 245` |
+| `Enabled custom fusions: ...` log line | `vllm/config/compilation.py:301-318` |
+| `mode`, `debug_dump_path`, `compile_sizes`, `inductor_compile_config`, `inductor_passes`, `cudagraph_capture_sizes` | `vllm/config/compilation.py:432, 446, 578, 598, 602, 651` |
+| `debug_dump_path` gets a `rank_{tp}_dp_{dp}` subfolder | `vllm/config/vllm.py:2797-2806` |
+
+## QK-Norm + RoPE fusion
+
+| Claim | Source |
+|---|---|
+| `enable_qk_norm_rope_fusion` adds `QKNormRoPEFusionPass` | `vllm/compilation/passes/pass_manager.py:216` |
+| Supported head dims (64, 128, 256); the pattern is traced with a cos/sin cache as wide as the whole head (`empty_*(4096, head_dim)`) | `vllm/compilation/passes/fusion/qk_norm_rope_fusion.py:31, 90-92` |
+| Match count is logged at DEBUG as `Fused QK Norm+RoPE on %s sites` | `qk_norm_rope_fusion.py:269` |
 
 ## Custom pass loading (Phase 3)
 
 | Claim | Source |
 |---|---|
-| Each `inductor_passes[k]` is resolved and stored in `inductor_compile_config[k]`, using `__import__(module).__dict__[func_name]` (top-level package for a dotted module). A non-`InductorPass` object is wrapped in `CallableInductorPass` | `vllm/config/compilation.py:1132-1152`; identical in v0.17.0 `:831-846` |
-| Only the entry under `current_platform.pass_key` is added to vLLM's `PostGradPassManager` | `vllm/compilation/backends.py:921-958` |
-| `pass_key` is `"post_grad_custom_post_pass"` | `vllm/platforms/interface.py:184-187` |
-| Pass order: vLLM passes, then `post_grad_custom_post_pass`, then `fix_functionalization` | `vllm/compilation/passes/pass_manager.py:99-105` |
-| vLLM's own tests use that key | `tests/compile/test_compile_ranges.py:100-106` |
-| `VllmPatternMatcherPass` / `VllmInductorPass` / `match_table` / `time_and_log`, and the debug summary `fusion pass matches: {...}` | `vllm/compilation/passes/vllm_inductor_pass.py:36-121` |
-| Module path is `vllm/compilation/passes/` in both v0.17.0 and v0.35.0 (the old `vllm/compilation/vllm_inductor_pass.py` 404s at v0.17.0). The import fallback is kept for safety | checked via raw.githubusercontent.com |
-| `VLLM_DISABLE_COMPILE_CACHE=1` forces passes to run, so their logs appear instead of a cache hit | `vllm/envs.py:405, 1560` |
+| Each `inductor_passes[k]` is resolved with `__import__(module).__dict__[func_name]` (which returns the top-level package for a dotted module) and stored in `inductor_compile_config[k]`. A non-`InductorPass` object is wrapped in `CallableInductorPass` | `vllm/config/compilation.py:947-962`; same in v0.17.0 `:831-846` and v0.35.0 `:1132-1152` |
+| Only the entry under `current_platform.pass_key` is added to vLLM's `PostGradPassManager` | `vllm/compilation/backends.py:962-999` |
+| `pass_key` is `"post_grad_custom_post_pass"` | `vllm/platforms/interface.py:184-186` |
+| Pass order: vLLM's passes, then `post_grad_custom_post_pass`, then `fix_functionalization`; `fusion pass matches: {...}` summary at DEBUG | `vllm/compilation/passes/pass_manager.py:97, 137`; `vllm/compilation/passes/vllm_inductor_pass.py:94-121` |
+| `InductorPass`, `CallableInductorPass`, `VllmInductorPass.time_and_log`, `VllmPatternMatcherPass.match_table` | `vllm/compilation/passes/inductor_pass.py:66, 112`; `vllm_inductor_pass.py:37, 60, 102` |
+| The compile-cache hash includes `inductor_compile_config`; pass objects are hashed via `uuid()`, and ours includes the `CORAL_*` tile knobs, so variants never share a cached graph. `debug_dump_path` is excluded from the hash, so the dump run sets `VLLM_DISABLE_COMPILE_CACHE=1` | `vllm/config/compilation.py:790-822`; `vllm/config/utils.py:309-312` |
+| AOT compile caching is on by default with torch ≥ 2.10 unless `VLLM_DISABLE_COMPILE_CACHE=1`; a cache hit logs `Directly load AOT compilation` / `Directly load the compiled graph(s)` | `vllm/envs.py:376, 379-388, 1450`; `vllm/compilation/decorators.py:327`; `vllm/compilation/backends.py:311` |
 
 ## PDL (Phase 3)
 
 | Claim | Source |
 |---|---|
-| vLLM gates PDL on `major >= 9` | `vllm/platforms/cuda.py:805-811` |
-| vLLM's own Triton PDL pattern: `tl.extra.cuda.gdc_wait()` / `gdc_launch_dependents()` | `vllm/kernels/triton/fused_pre_fc_norms.py:92-117` |
-| Triton exposes `gdc_wait`, `gdc_launch_dependents` and the `launch_pdl` launch option (a field of `CUDAOptions`) | Triton 3.5.0 `triton/language/extra/cuda/gdc.py:13, 28`; `triton/backends/nvidia/compiler.py:120`; `triton/backends/nvidia/driver.py:345` |
+| vLLM gates PDL on `major >= 9` | `vllm/platforms/cuda.py:738-744` |
+| vLLM's own Triton PDL pattern: `tl.extra.cuda.gdc_wait()` / `gdc_launch_dependents()` behind a constexpr | `vllm/model_executor/layers/mamba/ops/scatter_states.py:28-37, 104` |
+| Triton exposes `gdc_wait`, `gdc_launch_dependents` and the `launch_pdl` launch option (a field of `CUDAOptions`) | Triton 3.5.0 `triton/language/extra/cuda/gdc.py:13, 28`; `triton/backends/nvidia/compiler.py:120` |
 
-The notebook checks for all three at runtime (`fused_op.pdl_support()`) and logs what it finds.
-
-## Benchmarking and profiling (correction 5)
+## Benchmarking and profiling
 
 | Claim | Source |
 |---|---|
-| `vllm bench serve` flags: `--backend` (default `openai`), `--endpoint`, `--base-url`, `--max-concurrency`, `--save-result`, `--result-dir`, `--result-filename`, `--percentile-metrics`, `--metric-percentiles`, `--random-input-len`, `--random-output-len` | `vllm/benchmarks/serve.py:1723-1901`; `vllm/benchmarks/datasets/datasets.py:1608-1916` |
-| Result keys `median_tpot_ms`, `p99_tpot_ms`, `median_ttft_ms`, `output_throughput` | `vllm/benchmarks/serve.py:1394, 1497-1501` |
-| `VLLM_TORCH_PROFILER_DIR` is gone (v0.17 and v0.35). Profiling uses `--profiler-config {"profiler": "torch" \| "cuda", "torch_profiler_dir": ...}` plus `POST /start_profile` and `/stop_profile`. The notebook still falls back to the env var if it exists | `vllm/config/profiler.py:66-79`; `vllm/engine/arg_utils.py:1948`; `vllm/entrypoints/serve/profile/api_router.py:38` |
-| Log lines grepped: `torch.compile took`, `Dynamo bytecode transform time`, `Compiling a graph for`, `Directly load the compiled graph`, `Graph capturing finished`, `Model loading took` | `vllm/compilation/monitor.py:20`; `vllm/compilation/backends.py:272, 379, 1123`; `vllm/v1/worker/gpu/model_runner.py:462, 1248` |
+| `vllm bench serve` flags: `--backend`, `--max-concurrency`, `--save-result`, `--result-dir`, `--result-filename`, `--percentile-metrics`, `--metric-percentiles`; dataset flags `--dataset-name`, `--num-prompts`, `--random-input-len`, `--random-output-len` | `vllm/benchmarks/serve.py:1648-1865`; `vllm/benchmarks/datasets/datasets.py:1587-1894` |
+| Result keys `median_tpot_ms`, `p{N}_tpot_ms`, `output_throughput` | `vllm/benchmarks/serve.py:1327, 1432, 1561` |
+| Profiling via `--profiler-config {"profiler": "torch" \| "cuda", "torch_profiler_dir": ...}` plus `POST /start_profile` and `/stop_profile` | `vllm/config/profiler.py:15, 77, 117`; `vllm/engine/arg_utils.py:1908`; `vllm/entrypoints/serve/profile/api_router.py:38, 51` |
+| Log lines grepped: `Model loading took`, `Graph capturing finished`, `KV cache size: N tokens`, `Compiling a graph for ...`, `Dynamo bytecode transform time` | `vllm/v1/worker/gpu/model_runner.py:429, 1164`; `vllm/v1/core/kv_cache_utils.py:1148`; `vllm/compilation/backends.py:418, 1188` |
 
 ## What was tested here (CPU only, no GPU cells run)
 
 - `nbformat.validate` passes, and every code cell compiles (top-level `await` allowed).
-- `custom_pass.CustomFusionPass` was run on a `make_fx` aten graph of `attn * sigmoid(gate) @ W`, with vLLM modules stubbed out. It replaced exactly 1 site. It left broadcast-shape, fp32 and scalar-mul sigmoid uses alone. It pickles, its `uuid()` changes with the tile knobs, and the rewritten graph matches the reference within 1e-2.
-- `STATE.md` round-trip, `require_state`, the serving-parity comparison, the search (including resume and parity rejection), log scanning, and report generation (including the $/1B formula and the no-claim-without-parity rule) were exercised against fake results JSONs.
-- **Not tested:** anything that needs a GPU or vLLM (server start, Triton kernel execution, real match counts, benchmarks).
+- **Custom pass:** run on a `make_fx` aten graph of `attn * sigmoid(gate) @ W` with vLLM stubbed out. It replaced exactly 1 site and left broadcast, fp32 and scalar sigmoid uses alone. It pickles, its `uuid()` changes with the tile knobs, and the rewritten graph matches the reference.
+- **`hw.qwen35_impl`:** run against fake vLLM trees laid out like v0.33.0 (compiled) and v0.35.0 (eager NVIDIA package). It must report compiled=True and compiled=False respectively.
+- **State and orchestration:** `STATE.md` round-trip, `require_state`, `require_compiled_stock`, serving parity (with the stock-vs-stock control), the search (resume, parity rejection), log scanning, and report generation, all exercised against fake results JSONs.
+- **Not tested:** anything that needs a GPU or a real vLLM install (server start, Triton execution, real match counts, benchmarks).

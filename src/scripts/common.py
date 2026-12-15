@@ -24,19 +24,14 @@ PRIMARY_MODEL = "Qwen/Qwen3.5-0.8B"
 FALLBACK_MODEL = "Qwen/Qwen3-0.6B"
 PORT_TIER1, PORT_STOCK, PORT_TUNED = 8010, 8000, 8001
 MIN_VLLM = "0.17.0"
+# Pinned on purpose. vLLM 0.34.0 moved Qwen3.5 on CUDA to an eager, hand-fused
+# implementation (vllm/models/qwen3_5/nvidia/model.py) that has no
+# @support_torch_compile, so torch.compile / Inductor / every fusion pass
+# (built-in or custom) can never run on it. 0.33.0 is the last release whose
+# registry maps Qwen3_5ForConditionalGeneration to the torch.compile model
+# (vllm/model_executor/models/qwen3_5.py). See README_REFERENCES.md.
+VLLM_PIN = "0.33.0"
 CLEAN_GPU_MB = 500
-
-# vLLM 0.35 auto-enables "breakable CUDA graphs" for Qwen3.5 on NVIDIA, which sets
-# compilation mode to NONE: no torch.compile, no Inductor, no fusion passes (built-in
-# or custom). See vllm/config/vllm.py _QWEN3_5_ARCHITECTURES (L88-97),
-# default_breakable_cudagraph_architectures (L144-176), _maybe_enable_breakable_cudagraph
-# (L931-955). Every compile-based config therefore runs with this opt-out; true stock
-# (no env) stays the baseline.
-COMPILE_ENV = {"VLLM_USE_BREAKABLE_CUDAGRAPH": "0"}
-
-
-def with_compile(env: dict | None = None) -> dict:
-    return {**COMPILE_ENV, **(env or {})}
 
 _BEGIN = "<!-- STATE_JSON_BEGIN"
 _END = "STATE_JSON_END -->"
@@ -70,6 +65,28 @@ def _split_state_file() -> tuple[dict, str]:
 
 def load_state() -> dict:
     return _split_state_file()[0]
+
+
+def archive_if_vllm_changed(installed: str | None) -> str | None:
+    """Move STATE.md + results/ + profiles/ aside if they came from another vLLM version.
+
+    Results from a different vLLM (e.g. the 0.35 runs, where Qwen3.5 was never
+    compiled) must not be resumed or mixed into the report. Nothing is deleted:
+    the old files go to archive/<timestamp>_vllm<old>/ on Drive.
+    """
+    import shutil
+
+    prev = load_state().get("hardware", {}).get("vllm")
+    if not prev or not installed or prev == installed:
+        return None
+    dest = ROOT / "archive" / f"{_dt.datetime.now():%Y%m%d_%H%M%S}_vllm{prev}"
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in ("STATE.md", "results", "profiles"):
+        src = ROOT / name
+        if src.exists():
+            shutil.move(str(src), str(dest / name))
+    ensure_dirs()
+    return str(dest)
 
 
 def _deep_merge(dst: dict, src: dict) -> dict:

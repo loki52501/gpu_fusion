@@ -1,6 +1,6 @@
 """CustomFusionPass: rewrite `mul(x, sigmoid(g))` -> `coral::sigmoid_gate_mul(x, g)`.
 
-How vLLM loads it (checked against vLLM 0.17.0 and 0.35.0 source):
+How vLLM loads it (checked against vLLM 0.17.0, 0.33.0 (pinned) and 0.35.0 source):
   --compilation-config '{"inductor_passes":
         {"post_grad_custom_post_pass": "custom_pass.CUSTOM_FUSION_PASS"}}'
 with PYTHONPATH containing this folder.
