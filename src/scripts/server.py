@@ -56,6 +56,22 @@ def _tail(path, n=60) -> str:
         return ""
 
 
+def _root_cause(path, max_lines: int = 45) -> str:
+    """First traceback in the log (usually the EngineCore's real error) + the last error line."""
+    try:
+        lines = open(path, errors="replace").read().splitlines()
+    except OSError:
+        return ""
+    starts = [i for i, l in enumerate(lines) if "Traceback (most recent call last)" in l]
+    errs = [l for l in lines if re.search(r"\b(\w+Error|\w+Exception|CUDA out of memory)\b", l)]
+    out = []
+    if starts:
+        out += ["--- first traceback in log ---"] + lines[starts[0]: starts[0] + max_lines]
+    if errs:
+        out += ["--- last error line ---", errs[-1]]
+    return "\n".join(out) if out else _tail(path)
+
+
 def start_server(name: str, cmd: list[str], port: int, env_extra: dict | None = None,
                  timeout_s: int = 900, wrapper: list[str] | None = None) -> dict:
     """Popen `vllm serve` in its own process group, poll /health, return info incl. PID."""
@@ -86,10 +102,13 @@ def start_server(name: str, cmd: list[str], port: int, env_extra: dict | None = 
     info = {"name": name, "pid": proc.pid, "port": port, "log": str(log_path),
             "cmd": full, "env_extra": env_extra or {}, "startup_s": startup_s, "ready": ready}
     if not ready:
+        exited = proc.poll() is not None
         _kill_group(proc.pid)
-        reason = "exited" if proc.poll() is not None else f"timeout after {timeout_s}s"
+        reason = (f"process exited (code {proc.returncode})" if exited else
+                  f"not healthy within the notebook's {timeout_s}s startup budget; killed by the notebook")
         info["error"] = reason
-        print(f"[{name}] FAILED to become healthy ({reason}). Log tail:\n{_tail(log_path)}")
+        print(f"[{name}] FAILED to become healthy: {reason}. Log: {log_path}\n"
+              + (_root_cause(log_path) if exited else _tail(log_path, 25)))
         update_state({"servers": {name: {**info, "alive": False}}})
         raise RuntimeError(f"server {name} not healthy: {reason}")
     print(f"[{name}] healthy on :{port} after {startup_s}s (pid {proc.pid}); log {log_path}")
@@ -154,8 +173,15 @@ LOG_PATTERNS = {
     "breakable_cg": r"Auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1|auto-enabling VLLM_USE_BREAKABLE_CUDAGRAPH=1",
     # vllm/v1/worker/gpu/model_runner.py: "Graph capturing finished in %.0f secs, took %.2f GiB"
     "cudagraph": r"Graph capturing finished in ([\d.]+) secs?, took ([\d.]+) GiB",
-    # vllm/v1/worker/gpu/model_runner.py: "Model loading took %s GiB memory ..."
+    # vllm/v1/worker/gpu/model_runner.py: "Model loading took %s GiB memory and %.6f seconds"
     "model_mem_gib": r"Model loading took ([\d.]+) GiB",
+    "model_load_s": r"Model loading took [\d.]+ GiB memory and ([\d.]+) seconds",
+    # vllm/compilation/monitor.py: "Initial profiling/warmup run took %.2f s"
+    "profile_warmup_s": r"Initial profiling/warmup run took ([\d.]+) s",
+    # vllm/v1/engine/core.py: "init engine (profile, create kv cache, warmup model) took %.2f s"
+    "init_engine_s": r"init engine \(profile, create kv cache, warmup model\) took ([\d.]+) s",
+    # vllm/compilation/passes/fusion/qk_norm_rope_fusion.py early-return warnings
+    "qk_norm_rope_notes": r"(QK Norm\+RoPE fusion (?:not enabled|enabled, but)[^\n]*)",
     # vllm/config/compilation.py PassConfig.log_enabled_passes
     "enabled_fusions": r"Enabled custom fusions: (.*)",
     # vllm/compilation/passes/fusion/qk_norm_rope_fusion.py (DEBUG level)
@@ -181,8 +207,19 @@ def scan_log(path) -> dict:
         "cudagraphs_captured": bool(out["cudagraph"]),
         "torch_compile_s": float(out["torch_compile"][-1]) if out["torch_compile"] else None,
         "model_mem_gib": float(out["model_mem_gib"][-1]) if out["model_mem_gib"] else None,
-        "qk_norm_rope_sites": sum(int(x) for x in out["qk_norm_rope_sites"]),
+        # None = the pass never logged (did not run / cache hit); 0 = it ran and matched nothing
+        "qk_norm_rope_sites": (sum(int(x) for x in out["qk_norm_rope_sites"])
+                               if out["qk_norm_rope_sites"] else None),
+        "qk_norm_rope_notes": out["qk_norm_rope_notes"][-1] if out["qk_norm_rope_notes"] else "",
         "coral_matches": sum(int(x) for x in out["coral_matches"]),
+        "coral_pass_ran": bool(out["coral_matches"]),
+        "startup_breakdown_s": {
+            "model_load": float(out["model_load_s"][-1]) if out["model_load_s"] else None,
+            "torch_compile": float(out["torch_compile"][-1]) if out["torch_compile"] else None,
+            "profile_warmup": float(out["profile_warmup_s"][-1]) if out["profile_warmup_s"] else None,
+            "cudagraph_capture": float(out["cudagraph"][-1][0]) if out["cudagraph"] else None,
+            "init_engine_total": float(out["init_engine_s"][-1]) if out["init_engine_s"] else None,
+        },
         "graph_breaks": len(out["graph_break"]),
         "enabled_fusions": out["enabled_fusions"][-1] if out["enabled_fusions"] else "",
         "match_summary": out["match_summary"][-1] if out["match_summary"] else "",
@@ -196,19 +233,31 @@ def start_tier1(name: str = "tier1", compilation_config: dict | None = None,
     """4-layer dummy-weight server on :8010; tries nested then flat hf_overrides."""
     st = load_state()
     model = model or st.get("model", PRIMARY_MODEL)
-    order = TIER1_OVERRIDES
     if st.get("tier1_override") in (0, 1):
-        order = [TIER1_OVERRIDES[st["tier1_override"]]] + [o for i, o in enumerate(TIER1_OVERRIDES) if i != st["tier1_override"]]
+        # Phase 1 already found the working form: a later failure is a real failure of
+        # that config (crash, timeout), not a rejected override, so never fall back.
+        order = [TIER1_OVERRIDES[st["tier1_override"]]]
+    else:
+        order = TIER1_OVERRIDES
     last_err = None
-    for ov in order:
+    for i, ov in enumerate(order):
         cmd = build_cmd(model, 8010, compilation_config=compilation_config, hf_overrides=ov, dummy=True)
         try:
-            info = start_server(name, cmd, 8010, env_extra=env_extra, timeout_s=timeout_s)
+            info = start_server(name if i == 0 else f"{name}_flat_override", cmd, 8010,
+                                env_extra=env_extra, timeout_s=timeout_s)
         except RuntimeError as e:
             last_err = e
-            print(f"hf_overrides {ov} failed; trying next form")
+            if i + 1 < len(order):
+                print(f"hf_overrides {ov} failed; trying the next form")
+            continue
+        mem = scan_log(info["log"])["summary"]["model_mem_gib"]
+        if mem is None or mem >= 1.0:
+            stop_server(info)
+            last_err = RuntimeError(f"hf_overrides {ov} did not truncate the model to 4 layers "
+                                    f"(weights {mem} GiB, expected < 1.0)")
+            print(last_err)
             continue
         info["hf_overrides"] = ov
         update_state({"tier1_override": TIER1_OVERRIDES.index(ov)})
         return info
-    raise RuntimeError(f"Tier 1 server failed with every hf_overrides form: {last_err}")
+    raise RuntimeError(f"Tier 1 server failed: {last_err}")

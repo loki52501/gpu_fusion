@@ -81,7 +81,11 @@ def build_phase2_configs(intro: dict, fp8: bool, fx_dump_dir: str) -> tuple[list
         log.append("enable_qk_norm_rope_fusion not in PassConfig in this vLLM: QK A/B skipped")
     if "compile_sizes" in ccf:
         configs.append({"name": "compile_sizes", "cc": {"compile_sizes": [1, 2, 4, 8, 16]},
-                        "why": "static-shape Inductor graphs for small decode batches"})
+                        "why": "static-shape Inductor graphs for small decode batches. In vLLM 0.33 "
+                               "every single-size compile is also max-autotuned + coordinate-descent "
+                               "tuned (compiler_interface.py:770-776), so it compiles for ~8 min: "
+                               "25-minute startup budget",
+                        "timeout_s": 1500})
     if "cudagraph_capture_sizes" in ccf:
         configs.append({"name": "cudagraph_sizes_dense",
                         "cc": {"cudagraph_capture_sizes": [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128]},

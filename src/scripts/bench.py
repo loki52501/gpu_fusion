@@ -5,11 +5,25 @@ import json
 
 from common import DIRS, load_json, load_state, run, save_json
 
+# Protocol 2 = untimed warmup requests before every measurement (--num-warmups,
+# vllm/benchmarks/serve.py:1781, 926-948 at v0.33.0). A fresh server's first requests
+# pay one-time costs (Triton JIT / autotune of GDN and sampling kernels per batch
+# shape) that otherwise land inside the measured window: the first stock Tier 1 run
+# was 8% slower than the identical last one. Results from different protocols are
+# not comparable; the report checks this field.
+BENCH_PROTOCOL = 2
+
+
+def default_warmups(concurrency: int) -> int:
+    return max(8, 2 * concurrency)   # at least two full waves at the measured concurrency
+
 
 def bench_serve(port: int, model: str, result_name: str, concurrency: int,
                 input_len: int = 512, output_len: int = 128, num_prompts: int = 200,
-                meta: dict | None = None, timeout_s: int = 3600) -> dict:
+                meta: dict | None = None, timeout_s: int = 3600,
+                num_warmups: int | None = None) -> dict:
     out_dir = DIRS["results"]
+    num_warmups = default_warmups(concurrency) if num_warmups is None else num_warmups
     cmd = [
         "vllm", "bench", "serve",
         "--backend", "openai", "--endpoint", "/v1/completions",
@@ -18,7 +32,7 @@ def bench_serve(port: int, model: str, result_name: str, concurrency: int,
         "--random-input-len", str(input_len), "--random-output-len", str(output_len),
         "--num-prompts", str(num_prompts), "--max-concurrency", str(concurrency),
         "--percentile-metrics", "ttft,tpot", "--metric-percentiles", "50,99",
-        "--ignore-eos", "--seed", "0",
+        "--ignore-eos", "--seed", "0", "--num-warmups", str(num_warmups),
         "--save-result", "--result-dir", str(out_dir), "--result-filename", result_name,
     ]
     p = run(cmd, timeout=timeout_s)
@@ -31,7 +45,8 @@ def bench_serve(port: int, model: str, result_name: str, concurrency: int,
     res["coral_meta"] = {
         "bench_cmd": cmd, "hardware": st.get("hardware", {}),
         "concurrency": concurrency, "input_len": input_len, "output_len": output_len,
-        "num_prompts": num_prompts, **(meta or {}),
+        "num_prompts": num_prompts, "num_warmups": num_warmups, "bench_protocol": BENCH_PROTOCOL,
+        **(meta or {}),
     }
     save_json(path, res)
     print(f"  c={concurrency:<4} median TPOT {res.get('median_tpot_ms', float('nan')):8.2f} ms | "

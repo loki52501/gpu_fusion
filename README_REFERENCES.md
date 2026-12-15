@@ -32,6 +32,17 @@ Line numbers are for **v0.33.0** unless marked otherwise.
 
 **The fix:** pin `vllm==0.33.0`. The hardware cell reads the registry and the resolved model file and stops if the implementation isn't torch.compiled (`hw.qwen35_impl`). Phase 1 gates `phase1_torch_compile_ran` on the stock log, and Phases 2-4 call `phases.require_compiled_stock()` and refuse to run without it. Any Tier 1 row whose server log shows no torch.compile is marked invalid and can't win.
 
+## Fixes from the first v0.33.0 A100 run
+
+| Finding in the run | Source | Fix |
+|---|---|---|
+| `compile_sizes [1,2,4,8,16]`: `torch.compile took 468.07 s`, then 118 s of warmup, then the notebook's 600 s timeout killed it during CUDA-graph capture. Each single-size compile is also max-autotuned | `vllm/compilation/compiler_interface.py:769-776` (`set_inductor_config`: `max_autotune` and `coordinate_descent_tuning` for `is_single_size()` ranges); defaults `VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE=1`, `..._COORDINATE_DESCENT_TUNING=1` at `vllm/envs.py:2081-2088` | 25-minute startup budget for that row; the markdown states the cost |
+| After the failure, the notebook retried with the flat `{"num_hidden_layers": 4}` override, which wrote over the first attempt's log (root cause lost), and the flat form doesn't truncate Qwen3.5's nested text config | the nested override merges into `text_config` (`vllm/config/model.py:625-629`) | Once Phase 1 records the working override, no fallback is tried. Every Tier 1 server must load < 1 GiB of weights or it's rejected. A fallback attempt gets its own log, and failures print the first traceback (the EngineCore's real error) |
+| Stock vs stock on Tier 1: 4.68 vs 4.33 ms (8% "noise") with no warmup | `--num-warmups` (default 0) runs untimed requests at the benchmark concurrency before measuring: `vllm/benchmarks/serve.py:1781, 926-948` | `--num-warmups max(8, 2×concurrency)` on every benchmark; `bench_protocol: 2` recorded, and the report refuses to compare across protocols |
+| `qk_sites=0` was ambiguous: `sum()` over zero log lines is also 0. The pass logs unconditionally when it runs, and logs warnings when it disables itself | `vllm/compilation/passes/fusion/qk_norm_rope_fusion.py:267-269` (`__call__` → DEBUG line), `:215, 224, 231` (early-return warnings) | `None` = never logged, 0 = ran and matched nothing; warnings are captured |
+| Match-count "probe" starts doubled the cost of every `pass_config` row (probe with cache disabled, then a second full compile) | A custom `VLLM_LOGGING_CONFIG_PATH` dictConfig replaces vLLM's config (`vllm/logger.py:255-269`), and vLLM's record factory is still installed (`:228-231`); the path is read by `LoggingConfig` (`vllm/config/logging.py:42-43`) | One run per row: fresh compile + DEBUG for `vllm.compilation.*` only. Tested against the real vLLM 0.33.0 logger: compilation DEBUG lines print, scheduler DEBUG lines don't |
+| Tier 1 warm start 64 s (gate 45 s) with `torch.compile` only 0.38 s, so compile isn't the cost | `Model loading took ... seconds` (`model_runner.py:429`), `Initial profiling/warmup run took` (`vllm/compilation/monitor.py:92`), `Graph capturing finished` (`model_runner.py:1164`), `init engine (...) took` (`vllm/v1/engine/core.py:396-413`) | Phase 1a prints this breakdown; the gate stays honest (FAIL) |
+
 ## Model facts
 
 | Claim | Source |

@@ -10,37 +10,56 @@ from server import build_cmd, scan_log, start_server, start_tier1, stop_server
 TIER1_BENCH = dict(concurrency=16, input_len=512, output_len=128, num_prompts=100)
 
 
+def compile_debug_logging_config() -> "pathlib.Path":
+    """dictConfig for vLLM (VLLM_LOGGING_CONFIG_PATH, read by vllm/config/logging.py:42-43
+    and applied in vllm/logger.py:255-269): vLLM's default format, INFO for everything,
+    DEBUG only for vllm.compilation.* (the pass match counts). Verified against the
+    vLLM 0.33.0 logger: compilation DEBUG lines print, scheduler DEBUG lines don't."""
+    import json
+    import pathlib
+
+    cfg = {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {"vllm": {
+            "()": "vllm.logging_utils.NewLineFormatter",
+            "datefmt": "%m-%d %H:%M:%S",
+            "format": "(%(vllm_process_name)s pid=%(process)d) %(levelname)s %(asctime)s "
+                      "[%(fileinfo)s:%(lineno)d] %(message)s",
+            "log_level": "INFO"}},
+        "handlers": {"vllm": {"class": "logging.StreamHandler", "formatter": "vllm",
+                              "level": "DEBUG", "stream": "ext://sys.stdout"}},
+        "loggers": {"vllm": {"handlers": ["vllm"], "level": "INFO", "propagate": False},
+                    "vllm.compilation": {"level": "DEBUG"}},
+    }
+    path = pathlib.Path(DIRS["cache"]) / "coral_logging_compile_debug.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(cfg, indent=2))
+    return path
+
+
 def tier1_bench(name: str, cc: dict | None, env: dict | None = None, timeout_s: int = 600,
                 result_name: str | None = None, model: str | None = None,
-                fresh_compile: bool = False, probe_debug: bool = False) -> dict:
+                fresh_compile: bool = False, count_matches: bool = False) -> dict:
     """Clean GPU -> start 4-layer dummy server -> bench c=16 -> stop. Returns a summary row.
 
     fresh_compile=True sets VLLM_DISABLE_COMPILE_CACHE=1 so the Inductor passes
     actually run (and log their match counts) instead of loading cached graphs.
-    probe_debug=True first does a startup-only run with VLLM_LOGGING_LEVEL=DEBUG and
-    a fresh compile, to read the DEBUG-level fusion match counts, then benchmarks
-    at normal log level so DEBUG logging never distorts the latency numbers.
+    count_matches=True also turns on DEBUG logging for vllm.compilation.* only
+    (vLLM's fusion passes log their match counts at DEBUG), via a logging config
+    file. Serving-path loggers stay at INFO, so one run gives both the match
+    counts and clean latency numbers (no second "probe" start, no extra compile).
     """
     st = load_state()
     model = model or st.get("model")
     env = dict(env or {})
-    if fresh_compile:
+    if fresh_compile or count_matches:
         env["VLLM_DISABLE_COMPILE_CACHE"] = "1"
+    if count_matches:
+        env["VLLM_LOGGING_CONFIG_PATH"] = str(compile_debug_logging_config())
     assert_clean_gpu(f"tier1 {name}")
     result_name = result_name or f"tier1_{name}.json"
     row = {"name": name, "cc": cc, "env": env, "result_file": result_name}
-    if probe_debug:
-        try:
-            pinfo = start_tier1(name.replace("=", "_") + "_probe", compilation_config=cc,
-                                env_extra={**env, "VLLM_LOGGING_LEVEL": "DEBUG",
-                                           "VLLM_DISABLE_COMPILE_CACHE": "1"},
-                                timeout_s=timeout_s, model=model)
-            stop_server(pinfo)
-            row["probe_scan"] = scan_log(pinfo["log"])["summary"]
-            row["probe_log"] = pinfo["log"]
-        except RuntimeError as e:
-            row["probe_scan"] = {"error": str(e)}
-        assert_clean_gpu(f"tier1 {name} (after probe)")
     try:
         info = start_tier1(name.replace("=", "_"), compilation_config=cc, env_extra=env, timeout_s=timeout_s,
                            model=model)

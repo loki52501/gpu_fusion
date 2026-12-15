@@ -254,6 +254,8 @@ md(r"""
 
 > **What earlier A100 runs found.** On vLLM 0.35 the stock log never showed torch.compile. vLLM 0.34+ loads Qwen3.5 on CUDA from an eager, hand-fused implementation with no `@support_torch_compile`, and auto-enables breakable CUDA graphs for it. Setting `VLLM_USE_BREAKABLE_CUDAGRAPH=0` only changes the CUDA-graph mode; the model still isn't compiled. That's why every "tuned" number in those runs was stock. On the pinned 0.33.0, stock vLLM compiles Qwen3.5 (VLLM_COMPILE, -O2). The gate below **requires** `torch.compile` in the stock log, and Phases 2-4 refuse to run without it.
 
+> **Every benchmark warms up first.** `vllm bench serve --num-warmups` sends 2× concurrency (at least 8) untimed requests before measuring. A fresh server's first requests pay one-time costs, such as Triton JIT and autotuning of the DeltaNet and sampling kernels for each batch shape. Without warmups those costs land in the measured window: the first stock Tier 1 run came out 8% slower than the identical last one. Every results JSON records `num_warmups` and `bench_protocol`, and the report refuses to compare runs with different protocols.
+
 > The first Tier 1 start compiles from scratch and is usually slower than 45 s. The cell records that cold time, restarts once from the warm compile cache on Drive, and gates on the warm time. Both times go into `STATE.md`.
 """)
 code(r"""
@@ -277,9 +279,13 @@ finally:
     stop_server(warm)
 scan = scan_log(warm["log"])["summary"]
 print("cold start", cold_s, "s | warm start", warm["startup_s"], "s | reply:", repr(text))
-print("log scan:", scan)
+print("log scan:", {k: v for k, v in scan.items() if k != "startup_breakdown_s"})
+bd = scan["startup_breakdown_s"]
+known = sum(v for k, v in bd.items() if v and k in ("model_load", "init_engine_total"))
+print("warm-start breakdown (s):", bd, f"| process start + imports + API server ~ {warm['startup_s'] - known:.0f} s")
 mem_ok = scan["model_mem_gib"] is not None and scan["model_mem_gib"] < 1.0
-g1 = gate("phase1_tier1_startup_lt_45s", warm["startup_s"] < 45, f"warm {warm['startup_s']}s (cold {cold_s}s)")
+g1 = gate("phase1_tier1_startup_lt_45s", warm["startup_s"] < 45,
+          f"warm {warm['startup_s']}s (cold {cold_s}s); breakdown {bd}")
 g2 = gate("phase1_tier1_completion", isinstance(text, str), repr(text[:40]))
 g3 = gate("phase1_tier1_is_4_layers", mem_ok, f"model weights {scan['model_mem_gib']} GiB (< 1.0 means override applied)")
 update_state({"phase1": {"tier1": {"cold_s": cold_s, "warm_s": warm["startup_s"], "hf_overrides": warm["hf_overrides"],
@@ -343,8 +349,10 @@ md(r"""
 
 **Every row must really compile.** Each server log is checked for torch.compile. A row without it is marked invalid (its setting was inert) and can't win.
 
+**Match counts in one run.** Rows that change `pass_config` compile fresh (`VLLM_DISABLE_COMPILE_CACHE=1`, so the passes really run). They log **only** the `vllm.compilation.*` loggers at DEBUG, through a logging config file (`VLLM_LOGGING_CONFIG_PATH`). One server start gives both the match counts and clean latency. A count of `None` means the pass never logged, which is not the same as 0 matches.
+
 **Other knobs:**
-- `compile_sizes [1,2,4,8,16]`: build exact-shape kernels for small decode batches.
+- `compile_sizes [1,2,4,8,16]`: build exact-shape kernels for small decode batches. In vLLM 0.33 every single-size compile is **also max-autotuned** (`compiler_interface.py:770-776`), so this row compiles for about 8 minutes and gets a 25-minute startup budget. The last run killed it at 600 s.
 - A denser `cudagraph_capture_sizes` list: less padding between captured batch sizes.
 - `max_autotune`: Inductor benchmarks kernel variants. It gets an 8-minute compile budget.
 - One run with `debug_dump_path`, which writes the FX graph to `profiles/fx_dump/` so we can see what the compiler sees.
@@ -380,16 +388,17 @@ importlib.reload(phases)
 cfg = load_json(DIRS["results"] / "phase2_configs.json")["configs"]
 rows = []
 for c in cfg + [cfg[0] | {"name": "stock_repeat"}]:
-    probe = bool(c["cc"] and "pass_config" in c["cc"])
-    # probe: startup-only run at DEBUG level with a fresh compile (match counts are DEBUG logs and
-    # passes only log when they actually run), then the benchmark itself at normal log level.
+    counts = bool(c["cc"] and "pass_config" in c["cc"])
+    # counts: fresh compile (so the passes really run) + DEBUG logging for vllm.compilation.* only
+    # (match counts are DEBUG lines); serving loggers stay at INFO, so the latency is clean.
     row = phases.tier1_bench(f"phase2_{c['name']}", c["cc"], env=c.get("env"), timeout_s=c.get("timeout_s", 600),
                              result_name=f"phase2_tier1_{c['name'].replace('=', '_')}.json",
-                             probe_debug=probe)
-    scan = row.get("probe_scan") or row.get("log_scan", {})
+                             count_matches=counts)
+    scan = row.get("log_scan", {})
     row["notes"] = (f"compile={row.get('log_scan', {}).get('torch_compile_ran')} "
                     f"qk_sites={scan.get('qk_norm_rope_sites')} fusions='{scan.get('enabled_fusions')}'"
-                    + (f" matches={row.get('probe_scan', {}).get('match_summary', '')}" if probe else "")
+                    + (f" matches={scan.get('match_summary', '')}" if counts else "")
+                    + (f" qk_note='{scan.get('qk_norm_rope_notes')}'" if scan.get("qk_norm_rope_notes") else "")
                     + (" | expected no-op on BF16" if c.get("expect_noop") else "")
                     + (f" | ERROR {row['error'][:80]}" if row.get("error") else ""))
     if c["name"] == "max_autotune" and row.get("error"):
@@ -410,16 +419,18 @@ qk_off = next((r for r in rows if r["name"] == "phase2_enable_qk_norm_rope_fusio
 summary = {"rows": rows, "stock_median_tpot_ms": stock_tpot, "noise_frac": noise, "threshold_frac": threshold,
            "winner": win["name"] if win else "stock", "winner_cc": win["cc"] if win else None,
            "winner_env": (win.get("env") or {}) if win else {},
-           "qk_norm_rope": {"on": qk_on and qk_on.get("probe_scan"), "off": qk_off and qk_off.get("probe_scan")}}
+           "qk_norm_rope": {"on": qk_on and qk_on.get("log_scan"), "off": qk_off and qk_off.get("log_scan")}}
 save_json(DIRS["results"] / "phase2_summary.json", summary)
-qk_sites = ((qk_on or {}).get("probe_scan") or {}).get("qk_norm_rope_sites", 0)
+qk_sites = ((qk_on or {}).get("log_scan") or {}).get("qk_norm_rope_sites")   # None = pass never logged
 print(f"\nstock TPOT {stock_tpot:.3f} ms | noise {noise:.1%} | threshold {threshold:.1%} | winner: {summary['winner']}")
-print(f"QK-norm-rope fusion ON matched {qk_sites} site(s) on Qwen3.5 (partial RoPE 64/256).")
+print(f"QK-norm-rope fusion ON matched {qk_sites} site(s) on Qwen3.5 (partial RoPE 64/256)"
+      + ("" if qk_sites is not None else " -- None means the pass never logged: it did not run"))
 started = [r for r in rows if "compile_ok" in r]
 gate("phase2_all_rows_compiled", bool(started) and all(r["compile_ok"] for r in started),
      f"{sum(r['compile_ok'] for r in started)}/{len(started)} servers show torch.compile in their log")
 gate("phase2_tier1_sweep_done", len(rows) == len(cfg) + 1, f"{len(rows)} runs")
-gate("phase2_qk_norm_rope_ab_measured", qk_on is not None and qk_off is not None, f"ON sites={qk_sites}")
+gate("phase2_qk_norm_rope_ab_measured", qk_on is not None and qk_off is not None and qk_sites is not None,
+     f"ON sites={qk_sites}")
 update_state({"phase2": {"winner": summary["winner"], "winner_cc": summary["winner_cc"],
                          "winner_env": summary["winner_env"], "qk_norm_rope_sites": qk_sites,
                          "stock_tier1_tpot_ms": stock_tpot, "noise_frac": noise}})

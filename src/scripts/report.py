@@ -106,7 +106,11 @@ def build(gpu_hourly_usd: float | None = None, out_path: pathlib.Path | None = N
                 tn = pathlib.Path(tuned[c]).name
                 used.append(tn)
             bt, tt = b.get("output_throughput"), (t or {}).get("output_throughput")
-            if t and parity_ok and isinstance(bt, (int, float)) and isinstance(tt, (int, float)) and bt > 0:
+            same_protocol = (t is not None and b.get("coral_meta", {}).get("bench_protocol")
+                             == t.get("coral_meta", {}).get("bench_protocol"))
+            if t and not same_protocol:
+                change = "not comparable (different bench protocol: rerun Phase 1)"
+            elif t and parity_ok and isinstance(bt, (int, float)) and isinstance(tt, (int, float)) and bt > 0:
                 change = f"{_f(100 * (tt / bt - 1), 1)}%"
             elif t:
                 change = "not claimed (parity gate not passed)"
