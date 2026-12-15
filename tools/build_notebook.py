@@ -193,11 +193,11 @@ import os, sys, importlib
 SCRIPTS = "{ROOT}/scripts"
 if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
-import common
+# Import (or reload, after the %%writefile cells above) every helper module, so each
+# later section can run on its own right after Setup -- e.g. after a Colab reset.
 for m in ["common", "hw", "server", "bench", "profile_kernels", "passcfg", "parity_serving",
           "phases", "search", "report"]:
-    if m in sys.modules:
-        importlib.reload(sys.modules[m])
+    globals()[m] = importlib.reload(sys.modules[m]) if m in sys.modules else importlib.import_module(m)
 from common import *
 
 ensure_dirs()
@@ -440,7 +440,7 @@ append_log("Phase 2 / Tier 1 sweep", [f"{r['name']}: cc={json.dumps(r['cc'])} en
 """)
 code(r"""
 # 2c. One run with debug_dump_path -> profiles/fx_dump/ (what does the compiler actually see?)
-import re, shutil
+import re, shutil, server, passcfg
 dump = DIRS["profiles"] / "fx_dump"
 if dump.exists():
     shutil.rmtree(dump)
@@ -491,6 +491,7 @@ else:
 """)
 code(r"""
 # 2d. Promote the winner to Tier 2: parity first, then rerun the Phase 1 sweep
+import bench, phases
 st = require_state("phase2.winner")
 win_cc = st["phase2"]["winner_cc"]
 win_env = st["phase2"].get("winner_env") or {}
@@ -660,6 +661,7 @@ append_log("Phase 3 / Tier 1", [f"{r['name']}: cc={json.dumps(r['cc'])} env={r['
 """)
 code(r"""
 # 3d. If the custom pass won on Tier 1: temperature=0 parity on Tier 2, then the full sweep
+import bench, phases
 st = require_state("phase3.winner")
 if st["phase3"]["winner"] == "base":
     gate("phase3_promotion", True, "custom pass did not beat the base on Tier 1: not promoted (honest result)")
@@ -696,7 +698,7 @@ md(r"""
 writefile("demo/live_compare.py")
 code(r"""
 # 4a. Evolutionary search (10-12 candidates), each gated by test_parity.py, ranked by Tier 1 TPOT
-import search
+import search, phases
 importlib.reload(search); importlib.reload(phases)
 phases.require_compiled_stock()
 st = require_state("phase3.cc_hook", "phase2.winner")
@@ -734,6 +736,7 @@ append_log("Phase 4 / search", [f"log: {search.LOG}", f"stock tier1 tpot {stock_
 """)
 code(r"""
 # 4b. Final tuned config: parity (50 prompts, temperature=0) -> Tier 2 sweep -> STATE.md
+import bench, phases
 st = require_state("phase4")
 if st["phase4"].get("best"):
     cc, env = st["phase4"]["best_cc"], st["phase4"]["best_env"]
@@ -755,6 +758,7 @@ elif not (cc or env):
 """)
 code(r"""
 # 4c. 2x2 traffic matrix: {stock, tuned} x {interactive, batch}
+import bench, phases
 st = require_state("hardware")
 t = st.get("tuned", {"cc": None, "env": {}})
 PROFILES = {"interactive": dict(concurrency=4, input_len=1024, output_len=128, num_prompts=100),
@@ -775,6 +779,7 @@ append_log("Phase 4 / traffic matrix", [f"{s}/{p}: {bench.raw_metrics(r)}" for (
 """)
 code(r"""
 # 4d. Optional lm_eval gsm8k (limit 50) on stock and tuned. Set RUN_LM_EVAL = False to skip.
+import phases
 RUN_LM_EVAL = True
 st = require_state("hardware")
 t = st.get("tuned", {"cc": None, "env": {}})
@@ -802,6 +807,7 @@ else:
 """)
 code(r"""
 # 4e. Live side-by-side demo (8 concurrent streaming prompts per server)
+import phases
 sys.path.insert(0, str(DIRS["demo"]))
 import live_compare
 importlib.reload(live_compare)
